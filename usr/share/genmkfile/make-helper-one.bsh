@@ -2590,12 +2590,13 @@ make_git_tag_sign() {
   make_function_run make_git_tag_verify
 }
 
-## FIXME: This function's name implies that it verifies a *tag*, and
-## developer-meta-files uses it as such, but in practice it verifies
-## the commit a tag points to. It should probably verify the actual
-## tag instead. See corresponding TODO near
-## developer-meta-files/usr/libexec/developer-meta-files/git-helpers.bsh
-## function 'internal_git_verify_ref'.
+## TODO: forky: verify the TAG object's own signature here. sq-git
+## (sequoia-git 0.4.0, trixie) cannot verify git tags -- 'log' authenticates a
+## commit path, 'verify' checks archive signatures, neither covers a tag
+## signature. So this only confirms the tag exists and the COMMIT it points to
+## is policy-authorized. Switch to real tag verification once a forky sq-git
+## supports it. Matching TODO:
+## developer-meta-files/usr/bin/dm-packaging-helper-script 'internal_git_verify_ref'.
 make_git_tag_verify() {
   make_function_run make_git_tag_shared
   #make_log_and_run git verify-tag -- "$make_git_tag_version_number"
