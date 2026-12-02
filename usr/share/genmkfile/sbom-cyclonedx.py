@@ -16,22 +16,29 @@ from datetime import datetime, timezone
 from cyclonedx.factory.license import LicenseFactory
 from cyclonedx.model import Property
 from cyclonedx.model.bom import Bom
-from cyclonedx.model.component import Component, ComponentType
+from cyclonedx.model.component import Component, ComponentScope, ComponentType
 from cyclonedx.model.license import LicenseAcknowledgement, LicenseExpression
 from cyclonedx.output.json import JsonV1Dot6
 from packageurl import PackageURL
 
 
-def deb_component(name, version=None):
+def deb_component(name, version=None, scope=None):
     ## Every Debian package is a 'library' -- uniform for the root component and
     ## its dependencies, so one package is never typed two ways across SBOMs.
     purl = PackageURL(type="deb", namespace="debian", name=name, version=version)
+    bom_ref = purl.to_string()
+    ## A build dependency carries scope=excluded; suffix its bom_ref so a package
+    ## that is BOTH a runtime and a build dependency yields two distinct refs
+    ## (same purl), not a bom_ref collision.
+    if scope is ComponentScope.EXCLUDED:
+        bom_ref = f"{bom_ref}#build-depends"
     return Component(
         name=name,
         version=version,
         type=ComponentType.LIBRARY,
-        bom_ref=purl.to_string(),
+        bom_ref=bom_ref,
         purl=purl,
+        scope=scope,
     )
 
 
@@ -85,6 +92,7 @@ def main():
     binpkg = os.environ["BINPKG"]
     version = os.environ["VERSION"]
     deps = [dep for dep in os.environ["DEPS"].split("\n") if dep]
+    build_deps = [dep for dep in os.environ.get("BUILD_DEPS", "").split("\n") if dep]
     section = os.environ.get("SECTION", "")
     source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH", "")
 
@@ -114,7 +122,10 @@ def main():
     bom.metadata.properties.add(
         Property(
             name="genmkfile:sbom:source",
-            value="debian/control top-level dependencies (Pre-Depends, Depends)",
+            value=(
+                "debian/control top-level dependencies (Pre-Depends, Depends); "
+                "Build-Depends emitted as scope=excluded components"
+            ),
         )
     )
 
@@ -124,6 +135,15 @@ def main():
     for dep_component in dep_components:
         bom.components.add(dep_component)
     bom.register_dependency(root, dep_components)
+
+    ## Build-Depends: the build-time toolchain. Included for build-supply-chain
+    ## transparency but marked scope=excluded ("not reachable within a call graph
+    ## at runtime") and kept OUT of the root's runtime dependency graph, so a
+    ## vulnerability scanner does not treat a build-only tool as shipped runtime
+    ## attack surface. Names only, like the runtime deps. Permitted as additional
+    ## content above the CRA 'at the very least the top-level dependencies' floor.
+    for build_dep in build_deps:
+        bom.components.add(deb_component(build_dep, scope=ComponentScope.EXCLUDED))
 
     ## Generate SBOM json and normalize it.
     document = json.loads(JsonV1Dot6(bom).output_as_string(indent=2))

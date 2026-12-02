@@ -1302,7 +1302,7 @@ make_manpages() {
 make_sbom() {
   local control_file pkg_version pkg_source_date_epoch pkg_section package_list \
     binpkg_name binpkg_section raw_dep_lines_str dep_lines_str sbom_tag sbom_src \
-    is_multi_package
+    is_multi_package raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
 
@@ -1333,6 +1333,12 @@ make_sbom() {
 
   mkdir --parents -- usr/share/sbom
 
+  ## Build-Depends (source-level): the build toolchain. Emitted into every binary's SBOM as
+  ## scope=excluded components (build-supply-chain transparency without runtime false positives).
+  ## Names only, filtered + sorted like the runtime deps. Empty when no Build-Depends is present.
+  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends --no-field-names '' "${control_file}" || true)"
+  build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
+
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
   while IFS= read -r binpkg_name; do
     [ -n "${binpkg_name}" ] || continue
@@ -1354,8 +1360,9 @@ make_sbom() {
     fi
     sbom_src="usr/share/sbom/${binpkg_name}.cdx.json${sbom_tag}"
 
-    DEPS="${dep_lines_str}" BINPKG="${binpkg_name}" VERSION="${pkg_version}" \
-      SECTION="${binpkg_section}" SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
+    DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
+      VERSION="${pkg_version}" SECTION="${binpkg_section}" \
+      SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
       "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_src}"
     make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
   done <<< "${package_list}"
