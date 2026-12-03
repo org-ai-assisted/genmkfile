@@ -1304,7 +1304,7 @@ make_manpages() {
 make_sbom() {
   local control_file pkg_version pkg_source_date_epoch pkg_section package_list \
     binpkg_name binpkg_section raw_dep_lines_str dep_lines_str sbom_tag sbom_src sbom_tmp \
-    is_multi_package raw_build_depends_str build_dep_lines_str
+    sbom_license_tmp sbom_uses_reuse is_multi_package raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
 
@@ -1323,8 +1323,12 @@ make_sbom() {
 
   ## The emitter reads the source-tree SPDX license via 'reuse'; require it
   ## exactly when the package has adopted REUSE, so a missing tool fails loud
-  ## instead of silently dropping the license.
+  ## instead of silently dropping the license. The same flag gates the per-SBOM
+  ## '.license' sidecar below: a non-REUSE package runs no 'reuse lint' and must
+  ## not be littered with a spurious sidecar.
+  sbom_uses_reuse="false"
   if test -f REUSE.toml || test -f .reuse/dep5; then
+    sbom_uses_reuse="true"
     make_require reuse
   fi
 
@@ -1376,6 +1380,27 @@ make_sbom() {
       "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_tmp}"
     mv -f -- "${sbom_tmp}" "${sbom_src}"
     make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
+
+    ## REUSE coverage that TRAVELS WITH the generated SBOM: emit a '.license' sidecar so a
+    ## package adopting SBOM output is self-covering -- it needs NO hand-added
+    ## 'usr/share/sbom/**' glob in its REUSE.toml (a forgotten glob otherwise fails
+    ## 'reuse lint' only at build time, far from the cause). AGPL-3.0-or-later matches the
+    ## project convention, so it sets no NEW effective license and cannot conflict with an
+    ## existing REUSE.toml annotation (precedence 'closest' -> the sidecar wins with the SAME
+    ## id). Atomic (temp + mv), like the SBOM.
+    ## SINGLE-package only: a multi-package SBOM's on-disk name carries genmkfile's trailing
+    ## '#<pkg>' install-hash (sbom_tag), and a '<file>#<pkg>.license' sidecar BOTH misparses
+    ## that hash into a bogus package (the KNOWN LIMITATION in the multi-package install loop)
+    ## AND cannot match REUSE's '<file>.license' rule. Multi-package packages therefore keep
+    ## the REUSE.toml glob; emitting a sidecar there would be a latent build-breaker.
+    if [ "${sbom_uses_reuse}" = "true" ] && [ "${is_multi_package}" = "false" ]; then
+      sbom_license_tmp="usr/share/sbom/${binpkg_name}.cdx.json.license.new"
+      printf '%s\n' \
+        "SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>" \
+        "SPDX-License-Identifier: AGPL-3.0-or-later" > "${sbom_license_tmp}"
+      mv -f -- "${sbom_license_tmp}" "${sbom_src}.license"
+      make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}.license"
+    fi
   done <<< "${package_list}"
 }
 
