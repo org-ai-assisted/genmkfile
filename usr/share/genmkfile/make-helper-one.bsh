@@ -1303,7 +1303,7 @@ make_manpages() {
 ## reproducible; version-pinned SBOMs are a separate per-.deb build artifact.
 make_sbom() {
   local control_file pkg_version pkg_source_date_epoch pkg_section package_list \
-    binpkg_name binpkg_section raw_dep_lines_str dep_lines_str sbom_tag sbom_src \
+    binpkg_name binpkg_section raw_dep_lines_str dep_lines_str sbom_tag sbom_src sbom_tmp \
     is_multi_package raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
@@ -1364,10 +1364,17 @@ make_sbom() {
     fi
     sbom_src="usr/share/sbom/${binpkg_name}.cdx.json${sbom_tag}"
 
+    ## Write via a temp + atomic mv so a mid-run emitter failure (errexit) cannot leave a
+    ## truncated/partial SBOM where the committed artifact was: a bare '> ${sbom_src}' truncates
+    ## the target BEFORE the emitter runs. The temp sits in the same dir (same filesystem ->
+    ## the mv is a rename, atomic) and under usr/share/sbom (so REUSE's usr/share/sbom/** glob
+    ## already covers it); its '.new' name carries no genmkfile '#pkg' install-hash.
+    sbom_tmp="usr/share/sbom/${binpkg_name}.cdx.json.new"
     DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
       VERSION="${pkg_version}" SECTION="${binpkg_section}" \
       SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
-      "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_src}"
+      "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_tmp}"
+    mv -f -- "${sbom_tmp}" "${sbom_src}"
     make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
   done <<< "${package_list}"
 }
