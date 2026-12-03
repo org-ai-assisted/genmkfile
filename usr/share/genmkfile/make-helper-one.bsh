@@ -336,7 +336,9 @@ make_get_dependencies() {
   make_require grep-dctrl
 
   local raw_build_depends raw_runtime_depends
-  raw_build_depends="$(grep-dctrl --show-field=Build-Depends --no-field-names '' "${make_debian_control_file_absolute_path}")"
+  ## Read all three declared build-dependency fields: an arch- or indep-only build dep
+  ## (Build-Depends-Arch / Build-Depends-Indep) must be installed too, not silently dropped.
+  raw_build_depends="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${make_debian_control_file_absolute_path}")"
   make_deb_build_dependencies="$(make_dependencies_filter_helper <<<"${raw_build_depends}")"
 
   raw_runtime_depends="$(grep-dctrl --show-field=Depends --no-field-names '' "${make_debian_control_file_absolute_path}")"
@@ -1333,10 +1335,12 @@ make_sbom() {
 
   mkdir --parents -- usr/share/sbom
 
-  ## Build-Depends (source-level): the build toolchain. Emitted into every binary's SBOM as
-  ## scope=excluded components (build-supply-chain transparency without runtime false positives).
-  ## Names only, filtered + sorted like the runtime deps. Empty when no Build-Depends is present.
-  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends --no-field-names '' "${control_file}" || true)"
+  ## Build-Depends{,-Arch,-Indep} (source-level): the full declared build toolchain. Emitted into
+  ## every binary's SBOM as scope=excluded components (build-supply-chain transparency without
+  ## runtime false positives). Names only, filtered + sorted like the runtime deps. All three
+  ## build-dependency fields are read so an arch- or indep-only build dep is not dropped; empty
+  ## when none is present.
+  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${control_file}" || true)"
   build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
