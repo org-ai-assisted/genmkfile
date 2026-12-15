@@ -22,5 +22,7 @@
 dist-ai-tests:
   ## strip-nondeterminism normalizes the .orig tarball in make_dist
   ## ('make_require strip-nondeterminism'); the dist_debian_sibling suite drives it.
-  apt-packages: "python3 safe-rm dpkg-dev debhelper moreutils rsync dctrl-tools bc strip-nondeterminism"
+  ## python3-cyclonedx-lib + python3-packageurl back 'genmkfile sbom' (sbom-cyclonedx.py);
+  ## the sbom_reproducible suite drives that real code and FATALs without them.
+  apt-packages: "python3 safe-rm dpkg-dev debhelper moreutils rsync dctrl-tools bc strip-nondeterminism python3-cyclonedx-lib python3-packageurl"
   helper-scripts: true
