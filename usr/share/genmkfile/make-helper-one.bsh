@@ -279,10 +279,10 @@ make_dependencies_filter_helper() {
   ##   - architecture qualifiers like '[linux-any]' / '[!linux-any]'
   ##   - build-profile restrictions like '<!nocheck>'
   ##   - debhelper substitution markers (${shlibs:Depends} etc.)
-  ## Also reduces '|' to a space, without introducing unnecessary spaces.
-  ##
-  ## NOTE: an 'A | B' alternative keeps both names. Reducing it to the
-  ## first alternative correctly requires complex parsing that we don't need.
+  ## Also reduces '|' and newlines to spaces, without introducing unnecessary
+  ## spaces.
+  temp="$(cat)"
+  temp="${temp//$'\n'/ }"
   temp="$(sed \
     -e 's/,/ /g' \
     -e 's/([^)]*)//g' \
@@ -290,7 +290,7 @@ make_dependencies_filter_helper() {
     -e 's/<[^>]*>//g' \
     -e 's/\${[^}]*}//g' \
     -e 's/|/ /g' \
-    -e 's/ \+/ /g')"
+    -e 's/ \+/ /g' <<< "${temp}")"
   printf "%s\n" "${temp}"
 }
 
@@ -336,8 +336,8 @@ make_get_dependencies() {
   make_require grep-dctrl
 
   local raw_build_depends raw_runtime_depends
-  ## Read all three declared build-dependency fields: an arch- or indep-only build dep
-  ## (Build-Depends-Arch / Build-Depends-Indep) must be installed too, not silently dropped.
+  ## No commas will separate the Build-Depends-* fields themselves, but that's
+  ## fine because we strip those out anyway.
   raw_build_depends="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${make_debian_control_file_absolute_path}")"
   make_deb_build_dependencies="$(make_dependencies_filter_helper <<<"${raw_build_depends}")"
 
@@ -1293,18 +1293,13 @@ make_manpages() {
   shopt -u globstar dotglob nullglob
 }
 
-## This source-release SBOM carries NO dependency version numbers, by design.
-## The source vendors nothing (no dependency is copied into the tree), so it
-## pins no versions itself. debian/control only NAMES build and runtime
-## dependencies; the builder satisfies them from whichever Debian release is
-## current at build time (e.g. Trixie while stable), and alternative packages
-## may qualify -- so dependency versions are neither known nor fixed at
-## source-release time. Omitting them is correct and keeps the SBOM
-## reproducible; version-pinned SBOMs are a separate per-.deb build artifact.
+## TODO: Consider carefully whether "source SBOMs" make sense at all. They may
+## simply result in confusion.
 make_sbom() {
-  local control_file pkg_version pkg_source_date_epoch pkg_section package_list \
-    binpkg_name binpkg_section raw_dep_lines_str dep_lines_str sbom_tag sbom_src sbom_tmp \
-    sbom_license_tmp sbom_uses_reuse is_multi_package raw_build_depends_str build_dep_lines_str
+  local control_file pkg_version pkg_source_date_epoch pkg_section \
+    package_list binpkg_name binpkg_section raw_dep_lines_str dep_lines_str \
+    sbom_tag sbom_src sbom_tmp sbom_license_tmp sbom_uses_reuse \
+    is_multi_package raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
 
@@ -1314,20 +1309,13 @@ make_sbom() {
     return 0
   fi
   pkg_version="$(dpkg-parsechangelog --file='debian/changelog' --show-field='Version')"
-  ## Timestamp the SBOM with the changelog release date, honoring an existing
-  ## SOURCE_DATE_EPOCH if the build already set one.
   pkg_source_date_epoch="${SOURCE_DATE_EPOCH:-$(dpkg-parsechangelog --file='debian/changelog' --show-field='Timestamp')}"
-  ## Source-stanza Section only (the paragraph carrying a Source field); a binary without
-  ## its own Section inherits THIS, never a sibling binary's.
-  pkg_section="$(grep-dctrl --field=Source --regex '.' --show-field=Section --no-field-names "${control_file}")"
+  pkg_section="$(grep-dctrl --field=Source --regex --show-field=Section --no-field-names '.' "${control_file}")"
+  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${control_file}" || true)"
+  build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
-  ## The emitter reads the source-tree SPDX license via 'reuse'; require it
-  ## exactly when the package has adopted REUSE, so a missing tool fails loud
-  ## instead of silently dropping the license. The same flag gates the per-SBOM
-  ## '.license' sidecar below: a non-REUSE package runs no 'reuse lint' and must
-  ## not be littered with a spurious sidecar.
   sbom_uses_reuse="false"
-  if test -f REUSE.toml || test -f .reuse/dep5; then
+  if [ -f 'REUSE.toml' ]; then
     sbom_uses_reuse="true"
     make_require reuse
   fi
@@ -1338,14 +1326,6 @@ make_sbom() {
   fi
 
   mkdir --parents -- usr/share/sbom
-
-  ## Build-Depends{,-Arch,-Indep} (source-level): the full declared build toolchain. Emitted into
-  ## every binary's SBOM as scope=excluded components (build-supply-chain transparency without
-  ## runtime false positives). Names only, filtered + sorted like the runtime deps. All three
-  ## build-dependency fields are read so an arch- or indep-only build dep is not dropped; empty
-  ## when none is present.
-  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${control_file}" || true)"
-  build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
   while IFS= read -r binpkg_name; do
@@ -1368,11 +1348,6 @@ make_sbom() {
     fi
     sbom_src="usr/share/sbom/${binpkg_name}.cdx.json${sbom_tag}"
 
-    ## Write via a temp + atomic mv so a mid-run emitter failure (errexit) cannot leave a
-    ## truncated/partial SBOM where the committed artifact was: a bare '> ${sbom_src}' truncates
-    ## the target BEFORE the emitter runs. The temp sits in the same dir (same filesystem ->
-    ## the mv is a rename, atomic) and under usr/share/sbom (so REUSE's usr/share/sbom/** glob
-    ## already covers it); its '.new' name carries no genmkfile '#pkg' install-hash.
     sbom_tmp="usr/share/sbom/${binpkg_name}.cdx.json.new"
     DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
       VERSION="${pkg_version}" SECTION="${binpkg_section}" \
@@ -1381,23 +1356,11 @@ make_sbom() {
     mv -f -- "${sbom_tmp}" "${sbom_src}"
     make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
 
-    ## REUSE coverage that TRAVELS WITH the generated SBOM: emit a '.license' sidecar so a
-    ## package adopting SBOM output is self-covering -- it needs NO hand-added
-    ## 'usr/share/sbom/**' glob in its REUSE.toml (a forgotten glob otherwise fails
-    ## 'reuse lint' only at build time, far from the cause). AGPL-3.0-or-later matches the
-    ## project convention, so it sets no NEW effective license and cannot conflict with an
-    ## existing REUSE.toml annotation (precedence 'closest' -> the sidecar wins with the SAME
-    ## id). Atomic (temp + mv), like the SBOM.
-    ## SINGLE-package only: a multi-package SBOM's on-disk name carries genmkfile's trailing
-    ## '#<pkg>' install-hash (sbom_tag), and a '<file>#<pkg>.license' sidecar BOTH misparses
-    ## that hash into a bogus package (the KNOWN LIMITATION in the multi-package install loop)
-    ## AND cannot match REUSE's '<file>.license' rule. Multi-package packages therefore keep
-    ## the REUSE.toml glob; emitting a sidecar there would be a latent build-breaker.
     if [ "${sbom_uses_reuse}" = "true" ] && [ "${is_multi_package}" = "false" ]; then
-      sbom_license_tmp="usr/share/sbom/${binpkg_name}.cdx.json.license.new"
-      printf '%s\n' \
-        "SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>" \
-        "SPDX-License-Identifier: AGPL-3.0-or-later" > "${sbom_license_tmp}"
+      sbom_license_tmp="${sbom_src}.license.new"
+      ## FIXME: Email needs to be different for Kicksecure vs. Whonix packages.
+      printf '%s\n' "SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>
+SPDX-License-Identifier: AGPL-3.0-or-later" > "${sbom_license_tmp}"
       mv -f -- "${sbom_license_tmp}" "${sbom_src}.license"
       make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}.license"
     fi
@@ -2633,13 +2596,10 @@ make_git_tag_sign() {
   make_function_run make_git_tag_verify
 }
 
-## TODO: forky: verify the TAG object's own signature here. sq-git
-## (sequoia-git 0.4.0, trixie) cannot verify git tags -- 'log' authenticates a
-## commit path, 'verify' checks archive signatures, neither covers a tag
-## signature. So this only confirms the tag exists and the COMMIT it points to
-## is policy-authorized. Switch to real tag verification once a forky sq-git
-## supports it. Matching TODO:
-## developer-meta-files/usr/bin/dm-packaging-helper-script 'internal_git_verify_ref'.
+## TODO: forky: verify the tag object's own signature here. sq-git can't do
+## this yet, but will hopefully be able to in Forky. See matching TODO at
+## developer-meta-files/usr/bin/dm-packaging-helper-script function
+## 'internal_git_verify_ref'.
 make_git_tag_verify() {
   make_function_run make_git_tag_shared
   #make_log_and_run git verify-tag -- "$make_git_tag_version_number"
