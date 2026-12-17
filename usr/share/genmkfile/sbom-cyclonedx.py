@@ -24,17 +24,13 @@ from packageurl import PackageURL
 
 def deb_component(name, version=None, scope=None):
     purl = PackageURL(type="deb", namespace="debian", name=name, version=version)
-    bom_ref = purl.to_string()
     ## Prevent a bom-ref conflict when a dependency is both an "excluded" build
     ## dep and a "required" runtime dep.
     if scope is ComponentScope.EXCLUDED:
-        ## FIXME: This is illegal according to the package-url spec; "fragment"
-        ## identifiers are for package SUBPATHS, not arbitrary trailing
-        ## information. When a dependency is both a runtime and build
-        ## dependency, declare it ONCE as REQUIRED. Reserve EXCLUDED for
-        ## build-only dependencies. Do not avoid fixing this by arguing that
-        ## this is a bom-ref and therefore not a real purl.
-        bom_ref = f"{bom_ref}#build-depends"
+        bom_ref_purl = PackageURL(type="deb", namespace="debian", name=name, version=version, qualifiers={"build-dep": "true"})
+        bom_ref = bom_ref_purl.to_string()
+    else:
+        bom_ref = purl.to_string()
     ## debsbom considers all Debian packages to be "libraries" regardless of
     ## the section they are located in, so we do the same.
     return Component(
