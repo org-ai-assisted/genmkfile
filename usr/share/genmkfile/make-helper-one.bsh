@@ -419,6 +419,13 @@ make_get_variables_parse_stanzas() {
     case "${line}" in
       "Package: "*)
         package="${line#Package: }"
+        ## A new binary stanza starts: clear any 'Architecture:' carried over from
+        ## a PRECEDING stanza that did not reset it. The Source paragraph is
+        ## skipped via 'continue' before the end-of-stanza reset below and may
+        ## itself carry an 'Architecture:' field, which would otherwise leak into
+        ## this stanza and defeat the mandatory-field check. grep-dctrl emits
+        ## Package before Architecture, so this cannot clobber our own value.
+        binary_package_architecture=""
         ;;
       "Architecture: "*)
         binary_package_architecture="${line#Architecture: }"
