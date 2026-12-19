@@ -1530,6 +1530,17 @@ make_deb_pkg_build_shared() {
     return 0
   fi
 
+  ## No binary package is produced for this target architecture because
+  ## every stanza's 'Architecture:' restriction excludes it (for example an
+  ## 'Architecture: linux-amd64' dkms package targeted at arm64).
+  ## dpkg-buildpackage would abort with "no binary packages to build", so
+  ## skip this target. make_get_variables already left
+  ## make_package_debs_files_list empty for it.
+  if [ "${#make_package_debs_files_list[@]}" -eq 0 ]; then
+    make_output_info "Skipping build for target architecture '${target_architecture}': debian/control declares no binary package for it."
+    return 0
+  fi
+
   make_debhelper_token_check
 
   ## Make sure packages that should be REUSE-compliant actually are.
