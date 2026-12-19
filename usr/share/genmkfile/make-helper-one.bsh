@@ -433,6 +433,14 @@ make_get_variables_parse_stanzas() {
         if [ -z "${package}" ] || ! [[ "${package}" =~ ^[a-z0-9][a-z0-9+.-]+$ ]]; then
           exit_with_error 1 "invalid binary package name '${package}' in debian/control."
         fi
+        ## 'Architecture' is mandatory for a binary stanza (Debian policy). An
+        ## empty value means a malformed control that dpkg-buildpackage would
+        ## reject; fail loud rather than silently omit the binary and later skip
+        ## the build as if the package legitimately produced nothing.
+        if [ -z "${binary_package_architecture}" ]; then
+          exit_with_error 1 "binary package '${package}' lacks a mandatory 'Architecture:' field in debian/control."
+        fi
+        make_control_has_binary_package="true"
         true "package: ${package}"
         true "make_pkg_version: ${make_pkg_version}"
         true "make_pkg_revision: ${make_pkg_revision}"
@@ -627,7 +635,15 @@ make_get_variables() {
   make_debian_install_file_relative_path="debian/${make_source_package_name}.install"
 
   all_target_debs_are_arch_all="true"
+  make_control_has_binary_package="false"
   make_get_variables_parse_stanzas
+
+  ## A control with no binary package stanza (source-only / malformed) produces
+  ## nothing to build; dpkg-buildpackage would abort. Fail loud here rather than
+  ## let the empty make_package_debs_files_list read as a legitimate skip below.
+  if [ "${make_control_has_binary_package}" = "false" ]; then
+    exit_with_error 1 "debian/control declares no binary package to build."
+  fi
 
   true "make_package_list: ${make_package_list[*]}"
   true "make_package_debs_files_list: ${make_package_debs_files_list[*]}"
@@ -1519,7 +1535,7 @@ make_debhelper_token_check() {
 }
 
 make_deb_pkg_build_shared() {
-  local cow_folder base_folder package
+  local cow_folder base_folder package cowbuilder_chroot_architecture
   local -a make_cowbuilder_config_file_arg=()
 
   ## See if we even need to do a build.
@@ -1534,8 +1550,9 @@ make_deb_pkg_build_shared() {
   ## every stanza's 'Architecture:' restriction excludes it (for example an
   ## 'Architecture: linux-amd64' dkms package targeted at arm64).
   ## dpkg-buildpackage would abort with "no binary packages to build", so
-  ## skip this target. make_get_variables already left
-  ## make_package_debs_files_list empty for it.
+  ## skip this target. make_get_variables already rejected a malformed /
+  ## binary-package-less control, so an empty list here always means a
+  ## well-formed package that simply produces nothing for this target arch.
   if [ "${#make_package_debs_files_list[@]}" -eq 0 ]; then
     make_output_info "Skipping build for target architecture '${target_architecture}': debian/control declares no binary package for it."
     return 0
@@ -1614,8 +1631,19 @@ beforehand?"
     ## snapshot (e.g. '.0', '.1') so parallel package builds do not collide on one
     ## 'cow.cow_<arch>'. Empty by default -> unchanged single-build behavior. The read-only
     ## 'base.cow_<arch>' is shared safely (cowbuilder only reads it to seed each snapshot).
-    cow_folder="${cowbuilder_cache_dir}/cow.cow_${target_architecture}${make_cow_suffix:-}"
-    base_folder="${cowbuilder_cache_dir}/base.cow_${target_architecture}"
+    ## The cowbuilder base/snapshot must match the architecture cowbuilder is
+    ## invoked with (--architecture). For a trivially-cross-buildable package
+    ## that is the BUILD-HOST architecture -- the target .deb is produced via
+    ## --host-arch, so no per-target base is needed; otherwise it is the target
+    ## architecture (emulated). Deriving these from the target arch instead would
+    ## demand a base.cow_<target> that trivially-cross builds deliberately avoid.
+    if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
+      cowbuilder_chroot_architecture="${host_architecture}"
+    else
+      cowbuilder_chroot_architecture="${target_architecture}"
+    fi
+    cow_folder="${cowbuilder_cache_dir}/cow.cow_${cowbuilder_chroot_architecture}${make_cow_suffix:-}"
+    base_folder="${cowbuilder_cache_dir}/base.cow_${cowbuilder_chroot_architecture}"
 
     if [ -n "${dist_build_pbuilder_config_file:-}" ] && [ -r "${dist_build_pbuilder_config_file}" ]; then
       make_cowbuilder_config_file_arg=(--configfile "${dist_build_pbuilder_config_file}")
@@ -1703,18 +1731,15 @@ beforehand?"
     ## runs standalone it is unset and this expands to nothing, keeping
     ## unprivileged standalone builds working.
 
-    local cowbuilder_target_architecture cowbuilder_host_architecture_maybe
+    local cowbuilder_host_architecture_maybe
     if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
       ## --host-arch is, unintuitively, the architecture one is building a
-      ## package for, **not** the architecture one is building package on.
-      ## This is an artifact of compiler cross-build terminology. Therefore
-      ## this is not a typo; the target architecture (which we pass to
-      ## --architecture) is the architecture of the build host, while the
-      ## "host" architecture is the architecture of the build target.
-      cowbuilder_target_architecture="${host_architecture}"
+      ## package FOR, not the architecture one is building ON (an artifact of
+      ## compiler cross-build terminology). cowbuilder runs as the build host
+      ## (--architecture ${cowbuilder_chroot_architecture} = host_architecture)
+      ## and cross-produces the ${target_architecture} .deb via --host-arch.
       cowbuilder_host_architecture_maybe="--host-arch ${target_architecture}"
     else
-      cowbuilder_target_architecture="${target_architecture}"
       cowbuilder_host_architecture_maybe=""
     fi
 
@@ -1726,7 +1751,7 @@ beforehand?"
       ${UNSHARE_PID_NS:-} \
       cowbuilder \
       --debbuildopts="-sa" \
-      --architecture "${cowbuilder_target_architecture}" \
+      --architecture "${cowbuilder_chroot_architecture}" \
       ${cowbuilder_host_architecture_maybe} \
       "${make_cowbuilder_config_file_arg[@]}" \
       --build "${make_main_dsc_file}" \
