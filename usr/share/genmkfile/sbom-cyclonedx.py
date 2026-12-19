@@ -10,51 +10,108 @@
 
 import json
 import os
+import sys
+import subprocess
+from datetime import datetime, timezone
 
 from cyclonedx.model import Property
 from cyclonedx.model.bom import Bom
-from cyclonedx.model.component import Component, ComponentType
+from cyclonedx.model.component import Component, ComponentScope, ComponentType
+from cyclonedx.model.license import LicenseAcknowledgement, LicenseExpression
 from cyclonedx.output.json import JsonV1Dot6
 from packageurl import PackageURL
 
 
-def deb_component(name, component_type, version=None):
+def deb_component(name, version=None, scope=None):
     purl = PackageURL(type="deb", namespace="debian", name=name, version=version)
+    ## Prevent a bom-ref conflict when a dependency is both an "excluded" build
+    ## dep and a "required" runtime dep.
+    if scope is ComponentScope.EXCLUDED:
+        bom_ref_purl = PackageURL(type="deb", namespace="debian", name=name, version=version, qualifiers={"build-dep": "true"})
+        bom_ref = bom_ref_purl.to_string()
+    else:
+        bom_ref = purl.to_string()
+    ## debsbom considers all Debian packages to be "libraries" regardless of
+    ## the section they are located in, so we do the same.
     return Component(
         name=name,
         version=version,
-        type=component_type,
-        bom_ref=purl.to_string(),
+        type=ComponentType.LIBRARY,
+        bom_ref=bom_ref,
         purl=purl,
+        scope=scope,
     )
+
+
+def reuse_used_licenses():
+    if not os.path.exists("REUSE.toml"):
+        return []
+    result = subprocess.run(
+        ["reuse", "--root", ".", "lint", "--json"],
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        sys.exit(
+            "sbom-cyclonedx.py: 'reuse lint --json' produced no parseable output "
+            f"(exit {result.returncode}): {result.stderr.strip()}"
+        )
+    return sorted(set(report["summary"]["used_licenses"]))
 
 
 def main():
     binpkg = os.environ["BINPKG"]
     version = os.environ["VERSION"]
     deps = [dep for dep in os.environ["DEPS"].split("\n") if dep]
+    build_deps = [dep for dep in os.environ.get("BUILD_DEPS", "").split("\n") if dep]
+    section = os.environ.get("SECTION", "")
+    source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH", "")
 
     bom = Bom()
     bom.serial_number = None
-    bom.metadata.timestamp = None
-    root = deb_component(binpkg, ComponentType.APPLICATION, version)
+    if source_date_epoch:
+        bom.metadata.timestamp = datetime.fromtimestamp(
+            int(source_date_epoch), tz=timezone.utc
+        )
+    else:
+        bom.metadata.timestamp = None
+
+    root = deb_component(binpkg, version)
     bom.metadata.component = root
+
+    used_licenses = reuse_used_licenses()
+    if used_licenses:
+        root.licenses.add(
+            LicenseExpression(
+                value=" AND ".join(used_licenses),
+                acknowledgement=LicenseAcknowledgement.DECLARED,
+            )
+        )
+    if section:
+        root.properties.add(Property(name="section", value=section))
+
     bom.metadata.properties.add(
         Property(
             name="genmkfile:sbom:source",
-            value="debian/control top-level dependencies (Pre-Depends, Depends)",
+            value=(
+                "debian/control top-level dependencies (Pre-Depends, Depends, "
+                "Build-Depends)"
+            ),
         )
     )
 
-    ## FIXME: This will generate contradictory information across SBOMs.
-    ## helper-scripts for instance will declare itself as an application but
-    ## anything depending on it will call it a library.
-    ##
-    ## FIXME: No version information is included for dependencies.
-    dep_components = [deb_component(dep, ComponentType.LIBRARY) for dep in deps]
+    dep_components = [deb_component(dep) for dep in deps]
     for dep_component in dep_components:
         bom.components.add(dep_component)
     bom.register_dependency(root, dep_components)
+
+    ## Build dependencies aren't necessarily called but are used in the package
+    ## supply chain, so they are considered "excluded" in CycloneDX terms.
+    for build_dep in build_deps:
+        bom.components.add(deb_component(build_dep, scope=ComponentScope.EXCLUDED))
 
     ## Generate SBOM json and normalize it.
     document = json.loads(JsonV1Dot6(bom).output_as_string(indent=2))
