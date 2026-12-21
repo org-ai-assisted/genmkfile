@@ -518,6 +518,20 @@ make_get_variables() {
     make_folder_list_for_un_and_install=(bin boot dev etc home lib opt sbin srv sys usr var)
   fi
 
+  ## Extra install excludes from make_install_exclude_list: a whitespace/newline-separated list of
+  ## rsync --exclude patterns, settable via an env var OR a pre.bsh config drop-in (both land in
+  ## this same shell var). Appended to the build-residue defaults in genmkfile_install_exclude_patterns.
+  ## Anchored (leading '/') excludes an exact root-relative path (e.g. /etc/machine-id); bare matches
+  ## any path component. Lets a caller keep a shipped file out of 'install' -- e.g. not clobbering a
+  ## host's /etc/machine-id when installing a component checkout over the running system.
+  if [ -n "${make_install_exclude_list:-}" ]; then
+    local -a genmkfile_user_exclude_list=()
+    ## Split on whitespace incl. newlines WITHOUT globbing (read never does pathname expansion, so a
+    ## pattern like '*.conf' survives intact); -d '' consumes the whole multi-line value.
+    IFS=$' \t\n' read -r -d '' -a genmkfile_user_exclude_list <<< "${make_install_exclude_list}" || true
+    genmkfile_install_exclude_patterns+=("${genmkfile_user_exclude_list[@]}")
+  fi
+
   local my_user_id
   my_user_id="$(id -u)"
   if [ "${my_user_id}" = "0" ]; then
@@ -2176,15 +2190,39 @@ genmkfile_install_exclude_patterns=(
 )
 
 genmkfile_install_path_excluded() {
-  ## True when any component of the path matches the shared exclude set.
-  local rest="${1#/}" comp pattern
+  ## True when the path matches the shared exclude set. An ANCHORED pattern (leading '/') matches
+  ## the full root-relative path ('/etc/machine-id' -> exactly that file, like rsync's anchored
+  ## --exclude); a bare pattern matches any single path component (build residue like '*.pyc',
+  ## '.git'). The anchored case is required so a file excluded from the rsync is ALSO skipped by
+  ## the mode-fix loop -- otherwise install would still chmod it on the destination (e.g. loosen a
+  ## host's 0444 /etc/machine-id to 0644).
+  local path_full="/${1#/}" rest comp pattern
+  for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+    case "${pattern}" in
+      /*)
+        # shellcheck disable=SC2254  ## pattern is an intentional glob
+        case "${path_full}" in
+          ${pattern})
+            return 0
+            ;;
+        esac
+        ;;
+    esac
+  done
   ## Split on '/' with parameter expansion, since 'read' splits on newlines.
+  rest="${1#/}"
   while [ -n "${rest}" ]; do
     comp="${rest%%/*}"
     rest="${rest#"${comp}"}"
     rest="${rest#/}"
     [ -n "${comp}" ] || continue
     for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+      case "${pattern}" in
+        /*)
+          ## Anchored patterns are handled against the full path above.
+          continue
+          ;;
+      esac
       # shellcheck disable=SC2254  ## pattern is an intentional glob
       case "${comp}" in
         ${pattern})
