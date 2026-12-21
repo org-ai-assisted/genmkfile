@@ -519,16 +519,55 @@ make_get_variables() {
   fi
 
   ## Extra install excludes from make_install_exclude_list: a whitespace/newline-separated list of
-  ## rsync --exclude patterns, settable via an env var OR a pre.bsh config drop-in (both land in
-  ## this same shell var). Appended to the build-residue defaults in genmkfile_install_exclude_patterns.
-  ## Anchored (leading '/') excludes an exact root-relative path (e.g. /etc/machine-id); bare matches
-  ## any path component. Lets a caller keep a shipped file out of 'install' -- e.g. not clobbering a
-  ## host's /etc/machine-id when installing a component checkout over the running system.
+  ## ABSOLUTE LITERAL paths, settable via an env var OR a pre.bsh config drop-in (both land in this
+  ## same shell var). Appended to the build-residue defaults in genmkfile_install_exclude_patterns.
+  ## Each excludes an exact root-relative path and its whole subtree (e.g. /etc/machine-id). Lets a
+  ## caller keep a shipped file out of 'install' -- e.g. not clobbering a host's /etc/machine-id when
+  ## installing a component checkout over the running system.
   if [ -n "${make_install_exclude_list:-}" ]; then
     local -a genmkfile_user_exclude_list=()
-    ## Split on whitespace incl. newlines WITHOUT globbing (read never does pathname expansion, so a
-    ## pattern like '*.conf' survives intact); -d '' consumes the whole multi-line value.
+    ## Split on whitespace incl. newlines WITHOUT globbing (read never does pathname expansion);
+    ## -d '' consumes the whole multi-line value.
     IFS=$' \t\n' read -r -d '' -a genmkfile_user_exclude_list <<< "${make_install_exclude_list}" || true
+    ## genmkfile_install_path_excluded matches a user pattern LITERALLY (quoted, exact path or its
+    ## subtree), so the mode-fix / uninstall loops exactly track the rsync transfer. For that to hold
+    ## the pattern must be an absolute path with NO glob: accept only a leading '/' and reject every
+    ## glob metachar. A glob would diverge -- rsync's wildmatch and bash's case-glob disagree on '*'
+    ## crossing '/', '**', '?'/'[...]' (byte-vs-codepoint under C.UTF-8, differing bracket/range/class
+    ## rules), and '\' (bash escape vs rsync literal) -- so a loose approximation would chmod or delete
+    ## a host file rsync left alone, or abort on a file rsync did not copy. Globbing stays reserved for
+    ## the hardcoded build-residue defaults above (trusted, fixed), which the matcher's bare-component
+    ## branch still handles; only user input is validated here. No bare/relative pattern -- a caller
+    ## excludes a specific shipped path, which is always known absolute.
+    local genmkfile_user_pattern
+    for genmkfile_user_pattern in "${genmkfile_user_exclude_list[@]}"; do
+      case "${genmkfile_user_pattern}" in
+        /*)
+          ;;
+        *)
+          exit_with_error 1 "make_install_exclude_list: pattern '${genmkfile_user_pattern}' must be an absolute path (leading '/'); bare or relative patterns are unsupported."
+          ;;
+      esac
+      case "${genmkfile_user_pattern}" in
+        */)
+          exit_with_error 1 "make_install_exclude_list: trailing-slash pattern '${genmkfile_user_pattern}' is unsupported; pass the path without a trailing '/'."
+          ;;
+        *'*'* | *'?'* | *'['* | *']'*)
+          exit_with_error 1 "make_install_exclude_list: glob pattern '${genmkfile_user_pattern}' is unsupported; pass an exact absolute path (the matcher is literal, not rsync's wildmatch)."
+          ;;
+        *//* | */./* | */../* | */. | */..)
+          ## Non-canonical: rsync and the literal matcher both compare CANONICAL transfer-root paths
+          ## (no '//', '.', '..'), so such a pattern silently matches nothing -> fails OPEN (the host
+          ## file is NOT excluded, then clobbered). Reject rather than normalize.
+          exit_with_error 1 "make_install_exclude_list: non-canonical path '${genmkfile_user_pattern}' is unsupported; pass a canonical absolute path (no '//', '/./' or '/../')."
+          ;;
+      esac
+      ## Backslash: bash's case-glob treats it as an escape, rsync as a literal absent a wildcard;
+      ## stripping it with '//' (no glob ambiguity) detects it. Reject so the two never diverge.
+      if [ "${genmkfile_user_pattern}" != "${genmkfile_user_pattern//\\/}" ]; then
+        exit_with_error 1 "make_install_exclude_list: backslash in '${genmkfile_user_pattern}' is unsupported; pass an exact absolute path without a backslash."
+      fi
+    done
     genmkfile_install_exclude_patterns+=("${genmkfile_user_exclude_list[@]}")
   fi
 
@@ -2200,9 +2239,12 @@ genmkfile_install_path_excluded() {
   for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
     case "${pattern}" in
       /*)
-        # shellcheck disable=SC2254  ## pattern is an intentional glob
+        ## Anchored = the exact root-relative path OR its whole subtree (rsync, given the same
+        ## pattern, skips a matched directory and everything under it). Match the pattern LITERALLY
+        ## (it is quoted, so no bash glob crossing '/', which rsync never does): user anchored
+        ## patterns are validated glob-free at ingestion, and the hardcoded defaults are all bare.
         case "${path_full}" in
-          ${pattern})
+          "${pattern}" | "${pattern}"/*)
             return 0
             ;;
         esac
