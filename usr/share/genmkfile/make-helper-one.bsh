@@ -1374,7 +1374,7 @@ make_manpages() {
 make_sbom() {
   local control_file pkg_version pkg_source_date_epoch pkg_section \
     package_list binpkg_name binpkg_section raw_dep_lines_str dep_lines_str \
-    sbom_tag sbom_src sbom_tmp sbom_license_tmp sbom_uses_reuse \
+    sbom_tag sbom_src sbom_tmp sbom_license_tmp sbom_license_id sbom_uses_reuse \
     is_multi_package raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
@@ -1406,6 +1406,23 @@ make_sbom() {
 
   mkdir --parents -- usr/share/sbom
 
+  ## Compute the SBOM SPDX license expression ONCE, from the pristine tree
+  ## (usr/share/sbom still empty), and reuse it for every SBOM document and its
+  ## .license sidecar. Computing it per-file AFTER a .cdx.json is written lets a
+  ## 'usr/share/sbom/**' REUSE annotation match the new file and leak its
+  ## license, diverging the sidecar from the document and breaking idempotency /
+  ## 'reuse lint'.
+  sbom_license_id=""
+  if [ "${sbom_uses_reuse}" = "true" ]; then
+    sbom_license_id="$("${GENMKFILE_PATH}/sbom-cyclonedx.py" --print-license-expression)"
+    ## The single-package .license sidecar REQUIRES an id. Fail closed BEFORE
+    ## writing any SBOM, so an empty-license tree never leaves an orphaned,
+    ## uncovered .cdx.json behind.
+    if [ "${is_multi_package}" = "false" ] && [ -z "${sbom_license_id}" ]; then
+      exit_with_error 1 "${FUNCNAME[0]}: REUSE tree declared no used licenses; cannot write SBOM .license sidecar."
+    fi
+  fi
+
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
   while IFS= read -r binpkg_name; do
     [ -n "${binpkg_name}" ] || continue
@@ -1431,15 +1448,18 @@ make_sbom() {
     DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
       VERSION="${pkg_version}" SECTION="${binpkg_section}" \
       SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
+      SBOM_LICENSE_EXPRESSION="${sbom_license_id}" \
       "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_tmp}"
     mv -f -- "${sbom_tmp}" "${sbom_src}"
     make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
 
     if [ "${sbom_uses_reuse}" = "true" ] && [ "${is_multi_package}" = "false" ]; then
+      ## Sidecar SPDX id is the pristine-tree expression computed above -- the
+      ## SAME value the SBOM document declares, never a hard-coded literal.
       sbom_license_tmp="${sbom_src}.license.new"
       ## FIXME: Email needs to be different for Kicksecure vs. Whonix packages.
       printf '%s\n' "SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>
-SPDX-License-Identifier: AGPL-3.0-or-later" > "${sbom_license_tmp}"
+SPDX-License-Identifier: ${sbom_license_id}" > "${sbom_license_tmp}"
       mv -f -- "${sbom_license_tmp}" "${sbom_src}.license"
       make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}.license"
     fi

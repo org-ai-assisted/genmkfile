@@ -64,7 +64,23 @@ def reuse_used_licenses():
     return sorted(set(report["summary"]["used_licenses"]))
 
 
+def used_licenses_expression():
+    ## FIXME: summary.used_licenses is a flat SPDX-id list, so a
+    ## "GPL-2.0-only WITH Classpath-exception-2.0" is split into two symbols
+    ## and re-joined as an invalid "<exception> AND <license>". A faithful
+    ## expression needs reuse's per-file license data, not the summary.
+    return " AND ".join(reuse_used_licenses())
+
+
 def main():
+    ## '--print-license-expression': emit the tree's SPDX license expression
+    ## (consumed by the make-helper-one.bsh SBOM .license sidecar) and nothing
+    ## else, so the sidecar and this SBOM document declare the SAME
+    ## source-derived id instead of a hard-coded literal.
+    if "--print-license-expression" in sys.argv[1:]:
+        print(used_licenses_expression())
+        return
+
     binpkg = os.environ["BINPKG"]
     version = os.environ["VERSION"]
     ## Split on any whitespace: a Debian package name cannot contain whitespace,
@@ -86,15 +102,16 @@ def main():
     root = deb_component(binpkg, version)
     bom.metadata.component = root
 
-    used_licenses = reuse_used_licenses()
-    if used_licenses:
-        ## FIXME: summary.used_licenses is a flat SPDX-id list, so a
-        ## "GPL-2.0-only WITH Classpath-exception-2.0" is split into two symbols
-        ## and re-joined as an invalid "<exception> AND <license>". A faithful
-        ## expression needs reuse's per-file license data, not the summary.
+    ## Prefer the expression the caller (make_sbom) computed from the pristine
+    ## tree, so the SBOM document and its .license sidecar share one value and
+    ## cannot diverge; fall back to computing it for a standalone invocation.
+    license_expression = os.environ.get("SBOM_LICENSE_EXPRESSION")
+    if license_expression is None:
+        license_expression = used_licenses_expression()
+    if license_expression:
         root.licenses.add(
             LicenseExpression(
-                value=" AND ".join(used_licenses),
+                value=license_expression,
                 acknowledgement=LicenseAcknowledgement.DECLARED,
             )
         )
