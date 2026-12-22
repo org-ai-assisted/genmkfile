@@ -2235,7 +2235,15 @@ genmkfile_install_path_excluded() {
   ## '.git'). The anchored case is required so a file excluded from the rsync is ALSO skipped by
   ## the mode-fix loop -- otherwise install would still chmod it on the destination (e.g. loosen a
   ## host's 0444 /etc/machine-id to 0644).
-  local path_full="/${1#/}" rest comp pattern
+  ## Force case-SENSITIVE matching regardless of the AMBIENT shell state: the install mirrors a
+  ## case-sensitive rsync, so '/etc/foo' must NOT match a shipped '/etc/FOO'. bash 'case' folds
+  ## case under 'shopt -s nocasematch' EVEN for a quoted pattern, in BOTH arms below, so turn it
+  ## off (save + restore, like the nullglob handling elsewhere here) rather than trust the ambient
+  ## state -- a build with BASHOPTS=nocasematch would otherwise mark a shipped '/etc/FOO' excluded,
+  ## leaving the mode-fix loop to skip it (stale 0600) and uninstall to orphan it.
+  local path_full="/${1#/}" rest comp pattern nocasematch_was_set result=1
+  shopt -q nocasematch && nocasematch_was_set="true" || nocasematch_was_set="false"
+  shopt -u nocasematch
   for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
     case "${pattern}" in
       /*)
@@ -2245,35 +2253,49 @@ genmkfile_install_path_excluded() {
         ## patterns are validated glob-free at ingestion, and the hardcoded defaults are all bare.
         case "${path_full}" in
           "${pattern}" | "${pattern}"/*)
-            return 0
+            result=0
             ;;
         esac
         ;;
     esac
+    if [ "${result}" -eq 0 ]; then
+      break
+    fi
   done
-  ## Split on '/' with parameter expansion, since 'read' splits on newlines.
-  rest="${1#/}"
-  while [ -n "${rest}" ]; do
-    comp="${rest%%/*}"
-    rest="${rest#"${comp}"}"
-    rest="${rest#/}"
-    [ -n "${comp}" ] || continue
-    for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
-      case "${pattern}" in
-        /*)
-          ## Anchored patterns are handled against the full path above.
-          continue
-          ;;
-      esac
-      # shellcheck disable=SC2254  ## pattern is an intentional glob
-      case "${comp}" in
-        ${pattern})
-          return 0
-          ;;
-      esac
+  if [ "${result}" -ne 0 ]; then
+    ## Split on '/' with parameter expansion, since 'read' splits on newlines.
+    rest="${1#/}"
+    while [ -n "${rest}" ]; do
+      comp="${rest%%/*}"
+      rest="${rest#"${comp}"}"
+      rest="${rest#/}"
+      [ -n "${comp}" ] || continue
+      for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+        case "${pattern}" in
+          /*)
+            ## Anchored patterns are handled against the full path above.
+            continue
+            ;;
+        esac
+        # shellcheck disable=SC2254  ## pattern is an intentional glob
+        case "${comp}" in
+          ${pattern})
+            result=0
+            ;;
+        esac
+        if [ "${result}" -eq 0 ]; then
+          break
+        fi
+      done
+      if [ "${result}" -eq 0 ]; then
+        break
+      fi
     done
-  done
-  return 1
+  fi
+  if [ "${nocasematch_was_set}" = "true" ]; then
+    shopt -s nocasematch
+  fi
+  return "${result}"
 }
 
 make_helper() {
