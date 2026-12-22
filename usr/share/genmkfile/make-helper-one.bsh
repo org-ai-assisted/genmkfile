@@ -1391,7 +1391,10 @@ make_sbom() {
   build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
   sbom_uses_reuse="false"
-  if [ -f 'REUSE.toml' ]; then
+  ## Match sbom-cyclonedx.py reuse detection: REUSE.toml OR .reuse/dep5. Both
+  ## guarantee 'reuse' before the generator invokes it, and both get the SPDX
+  ## sidecar below.
+  if [ -f 'REUSE.toml' ] || [ -f '.reuse/dep5' ]; then
     sbom_uses_reuse="true"
     make_require reuse
   fi

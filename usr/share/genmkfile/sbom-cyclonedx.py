@@ -44,7 +44,9 @@ def deb_component(name, version=None, scope=None):
 
 
 def reuse_used_licenses():
-    if not os.path.exists("REUSE.toml"):
+    ## Match make-helper-one.bsh reuse-lint detection: a regular REUSE.toml OR
+    ## .reuse/dep5 file (isfile mirrors the shell's 'test -f').
+    if not (os.path.isfile("REUSE.toml") or os.path.isfile(".reuse/dep5")):
         return []
     result = subprocess.run(
         ["reuse", "--root", ".", "lint", "--json"],
@@ -65,8 +67,10 @@ def reuse_used_licenses():
 def main():
     binpkg = os.environ["BINPKG"]
     version = os.environ["VERSION"]
-    deps = [dep for dep in os.environ["DEPS"].split("\n") if dep]
-    build_deps = [dep for dep in os.environ.get("BUILD_DEPS", "").split("\n") if dep]
+    ## Split on any whitespace: a Debian package name cannot contain whitespace,
+    ## so a stray tab/space from the upstream filter cannot leak into a component.
+    deps = os.environ["DEPS"].split()
+    build_deps = os.environ.get("BUILD_DEPS", "").split()
     section = os.environ.get("SECTION", "")
     source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH", "")
 
@@ -84,6 +88,10 @@ def main():
 
     used_licenses = reuse_used_licenses()
     if used_licenses:
+        ## FIXME: summary.used_licenses is a flat SPDX-id list, so a
+        ## "GPL-2.0-only WITH Classpath-exception-2.0" is split into two symbols
+        ## and re-joined as an invalid "<exception> AND <license>". A faithful
+        ## expression needs reuse's per-file license data, not the summary.
         root.licenses.add(
             LicenseExpression(
                 value=" AND ".join(used_licenses),
