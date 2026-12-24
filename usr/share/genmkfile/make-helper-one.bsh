@@ -360,13 +360,13 @@ make_architecture_covers_target() {
       any | linux-any)
         return 0
         ;;
-      "any-${target##*-}")
-        ## Debian 'any-<cpu>' wildcard (e.g. 'any-amd64'): covers the target
-        ## when the CPU matches, regardless of OS (dpkg-architecture maps
-        ## 'any-amd64' onto 'linux-amd64', 'kfreebsd-amd64', ...).
-        ## ${target##*-} is the CPU of a bare ('amd64') or OS-qualified
-        ## ('linux-amd64') target.
-        return 0
+      any-*)
+        ## Debian 'any-<cpu>' wildcard (e.g. 'any-amd64'). Let dpkg decide, so the
+        ## match uses dpkg's own CPU table (armhf/armel -> arm, x32 -> amd64, ...)
+        ## rather than the arch-name suffix, which is NOT the CPU for those arches.
+        if dpkg-architecture -a"${target}" -i"${architecture_token}" 2>/dev/null; then
+          return 0
+        fi
         ;;
       "${target}" | "linux-${target}")
         return 0
