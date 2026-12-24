@@ -348,9 +348,9 @@ make_get_dependencies() {
 ## Returns 0 (true) if a debian/control 'Architecture:' field value covers the
 ## given target Debian architecture, i.e. dpkg-buildpackage building for that
 ## target produces a binary package for this stanza. Handles 'any', the
-## 'linux-any' / 'linux-<arch>' wildcards (e.g. dkms packages), and explicit
-## space-separated architecture lists. The architecture-independent value
-## 'all' is handled separately by the caller.
+## 'linux-any' / 'linux-<arch>' wildcards (e.g. dkms packages), the 'any-<cpu>'
+## wildcard, and explicit space-separated architecture lists. The
+## architecture-independent value 'all' is handled separately by the caller.
 make_architecture_covers_target() {
   local architecture_field="$1" target="$2" architecture_token
   ## $architecture_field is a space-separated list that must word-split.
@@ -358,6 +358,14 @@ make_architecture_covers_target() {
   for architecture_token in ${architecture_field}; do
     case "${architecture_token}" in
       any | linux-any)
+        return 0
+        ;;
+      "any-${target##*-}")
+        ## Debian 'any-<cpu>' wildcard (e.g. 'any-amd64'): covers the target
+        ## when the CPU matches, regardless of OS (dpkg-architecture maps
+        ## 'any-amd64' onto 'linux-amd64', 'kfreebsd-amd64', ...).
+        ## ${target##*-} is the CPU of a bare ('amd64') or OS-qualified
+        ## ('linux-amd64') target.
         return 0
         ;;
       "${target}" | "linux-${target}")
