@@ -279,10 +279,10 @@ make_dependencies_filter_helper() {
   ##   - architecture qualifiers like '[linux-any]' / '[!linux-any]'
   ##   - build-profile restrictions like '<!nocheck>'
   ##   - debhelper substitution markers (${shlibs:Depends} etc.)
-  ## Also reduces '|' to a space, without introducing unnecessary spaces.
-  ##
-  ## NOTE: an 'A | B' alternative keeps both names. Reducing it to the
-  ## first alternative correctly requires complex parsing that we don't need.
+  ## Also reduces '|' and newlines to spaces, without introducing unnecessary
+  ## spaces.
+  temp="$(cat)"
+  temp="${temp//$'\n'/ }"
   temp="$(sed \
     -e 's/,/ /g' \
     -e 's/([^)]*)//g' \
@@ -290,7 +290,7 @@ make_dependencies_filter_helper() {
     -e 's/<[^>]*>//g' \
     -e 's/\${[^}]*}//g' \
     -e 's/|/ /g' \
-    -e 's/ \+/ /g')"
+    -e 's/ \+/ /g' <<< "${temp}")"
   printf "%s\n" "${temp}"
 }
 
@@ -336,7 +336,9 @@ make_get_dependencies() {
   make_require grep-dctrl
 
   local raw_build_depends raw_runtime_depends
-  raw_build_depends="$(grep-dctrl --show-field=Build-Depends --no-field-names '' "${make_debian_control_file_absolute_path}")"
+  ## No commas will separate the Build-Depends-* fields themselves, but that's
+  ## fine because we strip those out anyway.
+  raw_build_depends="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${make_debian_control_file_absolute_path}")"
   make_deb_build_dependencies="$(make_dependencies_filter_helper <<<"${raw_build_depends}")"
 
   raw_runtime_depends="$(grep-dctrl --show-field=Depends --no-field-names '' "${make_debian_control_file_absolute_path}")"
@@ -346,9 +348,9 @@ make_get_dependencies() {
 ## Returns 0 (true) if a debian/control 'Architecture:' field value covers the
 ## given target Debian architecture, i.e. dpkg-buildpackage building for that
 ## target produces a binary package for this stanza. Handles 'any', the
-## 'linux-any' / 'linux-<arch>' wildcards (e.g. dkms packages), and explicit
-## space-separated architecture lists. The architecture-independent value
-## 'all' is handled separately by the caller.
+## 'linux-any' / 'linux-<arch>' wildcards (e.g. dkms packages), the 'any-<cpu>'
+## wildcard, and explicit space-separated architecture lists. The
+## architecture-independent value 'all' is handled separately by the caller.
 make_architecture_covers_target() {
   local architecture_field="$1" target="$2" architecture_token
   ## $architecture_field is a space-separated list that must word-split.
@@ -357,6 +359,14 @@ make_architecture_covers_target() {
     case "${architecture_token}" in
       any | linux-any)
         return 0
+        ;;
+      any-*)
+        ## Debian 'any-<cpu>' wildcard (e.g. 'any-amd64'). Let dpkg decide, so the
+        ## match uses dpkg's own CPU table (armhf/armel -> arm, x32 -> amd64, ...)
+        ## rather than the arch-name suffix, which is NOT the CPU for those arches.
+        if dpkg-architecture -a"${target}" -i"${architecture_token}" 2>/dev/null; then
+          return 0
+        fi
         ;;
       "${target}" | "linux-${target}")
         return 0
@@ -417,6 +427,13 @@ make_get_variables_parse_stanzas() {
     case "${line}" in
       "Package: "*)
         package="${line#Package: }"
+        ## A new binary stanza starts: clear any 'Architecture:' carried over from
+        ## a PRECEDING stanza that did not reset it. The Source paragraph is
+        ## skipped via 'continue' before the end-of-stanza reset below and may
+        ## itself carry an 'Architecture:' field, which would otherwise leak into
+        ## this stanza and defeat the mandatory-field check. grep-dctrl emits
+        ## Package before Architecture, so this cannot clobber our own value.
+        binary_package_architecture=""
         ;;
       "Architecture: "*)
         binary_package_architecture="${line#Architecture: }"
@@ -431,6 +448,14 @@ make_get_variables_parse_stanzas() {
         if [ -z "${package}" ] || ! [[ "${package}" =~ ^[a-z0-9][a-z0-9+.-]+$ ]]; then
           exit_with_error 1 "invalid binary package name '${package}' in debian/control."
         fi
+        ## 'Architecture' is mandatory for a binary stanza (Debian policy). An
+        ## empty value means a malformed control that dpkg-buildpackage would
+        ## reject; fail loud rather than silently omit the binary and later skip
+        ## the build as if the package legitimately produced nothing.
+        if [ -z "${binary_package_architecture}" ]; then
+          exit_with_error 1 "binary package '${package}' lacks a mandatory 'Architecture:' field in debian/control."
+        fi
+        make_control_has_binary_package="true"
         true "package: ${package}"
         true "make_pkg_version: ${make_pkg_version}"
         true "make_pkg_revision: ${make_pkg_revision}"
@@ -499,6 +524,59 @@ make_get_variables() {
   [ -n "${make_folder_list_for_un_and_install+x}" ] || make_folder_list_for_un_and_install=()
   if [ "${#make_folder_list_for_un_and_install[@]}" -eq 0 ]; then
     make_folder_list_for_un_and_install=(bin boot dev etc home lib opt sbin srv sys usr var)
+  fi
+
+  ## Extra install excludes from make_install_exclude_list: a whitespace/newline-separated list of
+  ## ABSOLUTE LITERAL paths, settable via an env var OR a pre.bsh config drop-in (both land in this
+  ## same shell var). Appended to the build-residue defaults in genmkfile_install_exclude_patterns.
+  ## Each excludes an exact root-relative path and its whole subtree (e.g. /etc/machine-id). Lets a
+  ## caller keep a shipped file out of 'install' -- e.g. not clobbering a host's /etc/machine-id when
+  ## installing a component checkout over the running system.
+  if [ -n "${make_install_exclude_list:-}" ]; then
+    local -a genmkfile_user_exclude_list=()
+    ## Split on whitespace incl. newlines WITHOUT globbing (read never does pathname expansion);
+    ## -d '' consumes the whole multi-line value.
+    IFS=$' \t\n' read -r -d '' -a genmkfile_user_exclude_list <<< "${make_install_exclude_list}" || true
+    ## genmkfile_install_path_excluded matches a user pattern LITERALLY (quoted, exact path or its
+    ## subtree), so the mode-fix / uninstall loops exactly track the rsync transfer. For that to hold
+    ## the pattern must be an absolute path with NO glob: accept only a leading '/' and reject every
+    ## glob metachar. A glob would diverge -- rsync's wildmatch and bash's case-glob disagree on '*'
+    ## crossing '/', '**', '?'/'[...]' (byte-vs-codepoint under C.UTF-8, differing bracket/range/class
+    ## rules), and '\' (bash escape vs rsync literal) -- so a loose approximation would chmod or delete
+    ## a host file rsync left alone, or abort on a file rsync did not copy. Globbing stays reserved for
+    ## the hardcoded build-residue defaults above (trusted, fixed), which the matcher's bare-component
+    ## branch still handles; only user input is validated here. No bare/relative pattern -- a caller
+    ## excludes a specific shipped path, which is always known absolute.
+    local genmkfile_user_pattern
+    for genmkfile_user_pattern in "${genmkfile_user_exclude_list[@]}"; do
+      case "${genmkfile_user_pattern}" in
+        /*)
+          ;;
+        *)
+          exit_with_error 1 "make_install_exclude_list: pattern '${genmkfile_user_pattern}' must be an absolute path (leading '/'); bare or relative patterns are unsupported."
+          ;;
+      esac
+      case "${genmkfile_user_pattern}" in
+        */)
+          exit_with_error 1 "make_install_exclude_list: trailing-slash pattern '${genmkfile_user_pattern}' is unsupported; pass the path without a trailing '/'."
+          ;;
+        *'*'* | *'?'* | *'['* | *']'*)
+          exit_with_error 1 "make_install_exclude_list: glob pattern '${genmkfile_user_pattern}' is unsupported; pass an exact absolute path (the matcher is literal, not rsync's wildmatch)."
+          ;;
+        *//* | */./* | */../* | */. | */..)
+          ## Non-canonical: rsync and the literal matcher both compare CANONICAL transfer-root paths
+          ## (no '//', '.', '..'), so such a pattern silently matches nothing -> fails OPEN (the host
+          ## file is NOT excluded, then clobbered). Reject rather than normalize.
+          exit_with_error 1 "make_install_exclude_list: non-canonical path '${genmkfile_user_pattern}' is unsupported; pass a canonical absolute path (no '//', '/./' or '/../')."
+          ;;
+      esac
+      ## Backslash: bash's case-glob treats it as an escape, rsync as a literal absent a wildcard;
+      ## stripping it with '//' (no glob ambiguity) detects it. Reject so the two never diverge.
+      if [ "${genmkfile_user_pattern}" != "${genmkfile_user_pattern//\\/}" ]; then
+        exit_with_error 1 "make_install_exclude_list: backslash in '${genmkfile_user_pattern}' is unsupported; pass an exact absolute path without a backslash."
+      fi
+    done
+    genmkfile_install_exclude_patterns+=("${genmkfile_user_exclude_list[@]}")
   fi
 
   local my_user_id
@@ -625,7 +703,15 @@ make_get_variables() {
   make_debian_install_file_relative_path="debian/${make_source_package_name}.install"
 
   all_target_debs_are_arch_all="true"
+  make_control_has_binary_package="false"
   make_get_variables_parse_stanzas
+
+  ## A control with no binary package stanza (source-only / malformed) produces
+  ## nothing to build; dpkg-buildpackage would abort. Fail loud here rather than
+  ## let the empty make_package_debs_files_list read as a legitimate skip below.
+  if [ "${make_control_has_binary_package}" = "false" ]; then
+    exit_with_error 1 "debian/control declares no binary package to build."
+  fi
 
   true "make_package_list: ${make_package_list[*]}"
   true "make_package_debs_files_list: ${make_package_debs_files_list[*]}"
@@ -1291,12 +1377,13 @@ make_manpages() {
   shopt -u globstar dotglob nullglob
 }
 
-## FIXME: SBOMs cannot be stored in packages themselves, as they must contain
-## dependency version information which is build-time dependent and would break
-## reproducible builds.
+## TODO: Consider carefully whether "source SBOMs" make sense at all. They may
+## simply result in confusion.
 make_sbom() {
-  local control_file pkg_version package_list binpkg_name raw_dep_lines_str \
-    dep_lines_str sbom_tag sbom_src is_multi_package
+  local control_file pkg_version pkg_source_date_epoch pkg_section \
+    package_list binpkg_name binpkg_section raw_dep_lines_str dep_lines_str \
+    sbom_tag sbom_src sbom_tmp sbom_license_tmp sbom_license_id sbom_uses_reuse \
+    is_multi_package raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
 
@@ -1306,6 +1393,19 @@ make_sbom() {
     return 0
   fi
   pkg_version="$(dpkg-parsechangelog --file='debian/changelog' --show-field='Version')"
+  pkg_source_date_epoch="${SOURCE_DATE_EPOCH:-$(dpkg-parsechangelog --file='debian/changelog' --show-field='Timestamp')}"
+  pkg_section="$(grep-dctrl --field=Source --regex --show-field=Section --no-field-names '.' "${control_file}")"
+  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${control_file}" || true)"
+  build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
+
+  sbom_uses_reuse="false"
+  ## Match sbom-cyclonedx.py reuse detection: REUSE.toml OR .reuse/dep5. Both
+  ## guarantee 'reuse' before the generator invokes it, and both get the SPDX
+  ## sidecar below.
+  if [ -f 'REUSE.toml' ] || [ -f '.reuse/dep5' ]; then
+    sbom_uses_reuse="true"
+    make_require reuse
+  fi
 
   is_multi_package="false"
   if make_pkgfiles_multi_package; then
@@ -1313,6 +1413,23 @@ make_sbom() {
   fi
 
   mkdir --parents -- usr/share/sbom
+
+  ## Compute the SBOM SPDX license expression ONCE, from the pristine tree
+  ## (usr/share/sbom still empty), and reuse it for every SBOM document and its
+  ## .license sidecar. Computing it per-file AFTER a .cdx.json is written lets a
+  ## 'usr/share/sbom/**' REUSE annotation match the new file and leak its
+  ## license, diverging the sidecar from the document and breaking idempotency /
+  ## 'reuse lint'.
+  sbom_license_id=""
+  if [ "${sbom_uses_reuse}" = "true" ]; then
+    sbom_license_id="$("${GENMKFILE_PATH}/sbom-cyclonedx.py" --print-license-expression)"
+    ## The single-package .license sidecar REQUIRES an id. Fail closed BEFORE
+    ## writing any SBOM, so an empty-license tree never leaves an orphaned,
+    ## uncovered .cdx.json behind.
+    if [ "${is_multi_package}" = "false" ] && [ -z "${sbom_license_id}" ]; then
+      exit_with_error 1 "${FUNCNAME[0]}: REUSE tree declared no used licenses; cannot write SBOM .license sidecar."
+    fi
+  fi
 
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
   while IFS= read -r binpkg_name; do
@@ -1325,15 +1442,35 @@ make_sbom() {
     raw_dep_lines_str="$(grep-dctrl --field=Package --exact-match "${binpkg_name}" --show-field=Pre-Depends,Depends --no-field-names "${control_file}" || true)"
     dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_dep_lines_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
+    ## Per-binary Section, falling back to the source-level Section.
+    binpkg_section="$(grep-dctrl --field=Package --exact-match "${binpkg_name}" --show-field=Section --no-field-names "${control_file}")"
+    [ -n "${binpkg_section}" ] || binpkg_section="${pkg_section}"
+
     sbom_tag=""
     if [ "${is_multi_package}" = "true" ]; then
       sbom_tag="#${binpkg_name}"
     fi
     sbom_src="usr/share/sbom/${binpkg_name}.cdx.json${sbom_tag}"
 
-    DEPS="${dep_lines_str}" BINPKG="${binpkg_name}" VERSION="${pkg_version}" \
-      "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_src}"
+    sbom_tmp="usr/share/sbom/${binpkg_name}.cdx.json.new"
+    DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
+      VERSION="${pkg_version}" SECTION="${binpkg_section}" \
+      SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
+      SBOM_LICENSE_EXPRESSION="${sbom_license_id}" \
+      "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_tmp}"
+    mv -f -- "${sbom_tmp}" "${sbom_src}"
     make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
+
+    if [ "${sbom_uses_reuse}" = "true" ] && [ "${is_multi_package}" = "false" ]; then
+      ## Sidecar SPDX id is the pristine-tree expression computed above -- the
+      ## SAME value the SBOM document declares, never a hard-coded literal.
+      sbom_license_tmp="${sbom_src}.license.new"
+      ## FIXME: Email needs to be different for Kicksecure vs. Whonix packages.
+      printf '%s\n' "SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>
+SPDX-License-Identifier: ${sbom_license_id}" > "${sbom_license_tmp}"
+      mv -f -- "${sbom_license_tmp}" "${sbom_src}.license"
+      make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}.license"
+    fi
   done <<< "${package_list}"
 }
 
@@ -1489,7 +1626,7 @@ make_debhelper_token_check() {
 }
 
 make_deb_pkg_build_shared() {
-  local cow_folder base_folder package
+  local cow_folder base_folder package cowbuilder_chroot_architecture
   local -a make_cowbuilder_config_file_arg=()
 
   ## See if we even need to do a build.
@@ -1497,6 +1634,18 @@ make_deb_pkg_build_shared() {
   if [ "${all_target_debs_are_arch_all}" = 'true' ] \
     && ! [ "${target_architecture}" = "${first_arch}" ]; then
     make_output_info "Skipping build because all binaries built by this package are arch-all and they have already been built."
+    return 0
+  fi
+
+  ## No binary package is produced for this target architecture because
+  ## every stanza's 'Architecture:' restriction excludes it (for example an
+  ## 'Architecture: linux-amd64' dkms package targeted at arm64).
+  ## dpkg-buildpackage would abort with "no binary packages to build", so
+  ## skip this target. make_get_variables already rejected a malformed /
+  ## binary-package-less control, so an empty list here always means a
+  ## well-formed package that simply produces nothing for this target arch.
+  if [ "${#make_package_debs_files_list[@]}" -eq 0 ]; then
+    make_output_info "Skipping build for target architecture '${target_architecture}': debian/control declares no binary package for it."
     return 0
   fi
 
@@ -1573,8 +1722,19 @@ beforehand?"
     ## snapshot (e.g. '.0', '.1') so parallel package builds do not collide on one
     ## 'cow.cow_<arch>'. Empty by default -> unchanged single-build behavior. The read-only
     ## 'base.cow_<arch>' is shared safely (cowbuilder only reads it to seed each snapshot).
-    cow_folder="${cowbuilder_cache_dir}/cow.cow_${target_architecture}${make_cow_suffix:-}"
-    base_folder="${cowbuilder_cache_dir}/base.cow_${target_architecture}"
+    ## The cowbuilder base/snapshot must match the architecture cowbuilder is
+    ## invoked with (--architecture). For a trivially-cross-buildable package
+    ## that is the BUILD-HOST architecture -- the target .deb is produced via
+    ## --host-arch, so no per-target base is needed; otherwise it is the target
+    ## architecture (emulated). Deriving these from the target arch instead would
+    ## demand a base.cow_<target> that trivially-cross builds deliberately avoid.
+    if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
+      cowbuilder_chroot_architecture="${host_architecture}"
+    else
+      cowbuilder_chroot_architecture="${target_architecture}"
+    fi
+    cow_folder="${cowbuilder_cache_dir}/cow.cow_${cowbuilder_chroot_architecture}${make_cow_suffix:-}"
+    base_folder="${cowbuilder_cache_dir}/base.cow_${cowbuilder_chroot_architecture}"
 
     if [ -n "${dist_build_pbuilder_config_file:-}" ] && [ -r "${dist_build_pbuilder_config_file}" ]; then
       make_cowbuilder_config_file_arg=(--configfile "${dist_build_pbuilder_config_file}")
@@ -1662,18 +1822,15 @@ beforehand?"
     ## runs standalone it is unset and this expands to nothing, keeping
     ## unprivileged standalone builds working.
 
-    local cowbuilder_target_architecture cowbuilder_host_architecture_maybe
+    local cowbuilder_host_architecture_maybe
     if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
       ## --host-arch is, unintuitively, the architecture one is building a
-      ## package for, **not** the architecture one is building package on.
-      ## This is an artifact of compiler cross-build terminology. Therefore
-      ## this is not a typo; the target architecture (which we pass to
-      ## --architecture) is the architecture of the build host, while the
-      ## "host" architecture is the architecture of the build target.
-      cowbuilder_target_architecture="${host_architecture}"
+      ## package FOR, not the architecture one is building ON (an artifact of
+      ## compiler cross-build terminology). cowbuilder runs as the build host
+      ## (--architecture ${cowbuilder_chroot_architecture} = host_architecture)
+      ## and cross-produces the ${target_architecture} .deb via --host-arch.
       cowbuilder_host_architecture_maybe="--host-arch ${target_architecture}"
     else
-      cowbuilder_target_architecture="${target_architecture}"
       cowbuilder_host_architecture_maybe=""
     fi
 
@@ -1685,7 +1842,7 @@ beforehand?"
       ${UNSHARE_PID_NS:-} \
       cowbuilder \
       --debbuildopts="-sa" \
-      --architecture "${cowbuilder_target_architecture}" \
+      --architecture "${cowbuilder_chroot_architecture}" \
       ${cowbuilder_host_architecture_maybe} \
       "${make_cowbuilder_config_file_arg[@]}" \
       --build "${make_main_dsc_file}" \
@@ -2103,24 +2260,73 @@ genmkfile_install_exclude_patterns=(
 )
 
 genmkfile_install_path_excluded() {
-  ## True when any component of the path matches the shared exclude set.
-  local rest="${1#/}" comp pattern
-  ## Split on '/' with parameter expansion, since 'read' splits on newlines.
-  while [ -n "${rest}" ]; do
-    comp="${rest%%/*}"
-    rest="${rest#"${comp}"}"
-    rest="${rest#/}"
-    [ -n "${comp}" ] || continue
-    for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
-      # shellcheck disable=SC2254  ## pattern is an intentional glob
-      case "${comp}" in
-        ${pattern})
-          return 0
-          ;;
-      esac
-    done
+  ## True when the path matches the shared exclude set. An ANCHORED pattern (leading '/') matches
+  ## the full root-relative path ('/etc/machine-id' -> exactly that file, like rsync's anchored
+  ## --exclude); a bare pattern matches any single path component (build residue like '*.pyc',
+  ## '.git'). The anchored case is required so a file excluded from the rsync is ALSO skipped by
+  ## the mode-fix loop -- otherwise install would still chmod it on the destination (e.g. loosen a
+  ## host's 0444 /etc/machine-id to 0644).
+  ## Force case-SENSITIVE matching regardless of the AMBIENT shell state: the install mirrors a
+  ## case-sensitive rsync, so '/etc/foo' must NOT match a shipped '/etc/FOO'. bash 'case' folds
+  ## case under 'shopt -s nocasematch' EVEN for a quoted pattern, in BOTH arms below, so turn it
+  ## off (save + restore, like the nullglob handling elsewhere here) rather than trust the ambient
+  ## state -- a build with BASHOPTS=nocasematch would otherwise mark a shipped '/etc/FOO' excluded,
+  ## leaving the mode-fix loop to skip it (stale 0600) and uninstall to orphan it.
+  local path_full="/${1#/}" rest comp pattern nocasematch_was_set result=1
+  shopt -q nocasematch && nocasematch_was_set="true" || nocasematch_was_set="false"
+  shopt -u nocasematch
+  for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+    case "${pattern}" in
+      /*)
+        ## Anchored = the exact root-relative path OR its whole subtree (rsync, given the same
+        ## pattern, skips a matched directory and everything under it). Match the pattern LITERALLY
+        ## (it is quoted, so no bash glob crossing '/', which rsync never does): user anchored
+        ## patterns are validated glob-free at ingestion, and the hardcoded defaults are all bare.
+        case "${path_full}" in
+          "${pattern}" | "${pattern}"/*)
+            result=0
+            ;;
+        esac
+        ;;
+    esac
+    if [ "${result}" -eq 0 ]; then
+      break
+    fi
   done
-  return 1
+  if [ "${result}" -ne 0 ]; then
+    ## Split on '/' with parameter expansion, since 'read' splits on newlines.
+    rest="${1#/}"
+    while [ -n "${rest}" ]; do
+      comp="${rest%%/*}"
+      rest="${rest#"${comp}"}"
+      rest="${rest#/}"
+      [ -n "${comp}" ] || continue
+      for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+        case "${pattern}" in
+          /*)
+            ## Anchored patterns are handled against the full path above.
+            continue
+            ;;
+        esac
+        # shellcheck disable=SC2254  ## pattern is an intentional glob
+        case "${comp}" in
+          ${pattern})
+            result=0
+            ;;
+        esac
+        if [ "${result}" -eq 0 ]; then
+          break
+        fi
+      done
+      if [ "${result}" -eq 0 ]; then
+        break
+      fi
+    done
+  fi
+  if [ "${nocasematch_was_set}" = "true" ]; then
+    shopt -s nocasematch
+  fi
+  return "${result}"
 }
 
 make_helper() {
@@ -2566,12 +2772,10 @@ make_git_tag_sign() {
   make_function_run make_git_tag_verify
 }
 
-## FIXME: This function's name implies that it verifies a *tag*, and
-## developer-meta-files uses it as such, but in practice it verifies
-## the commit a tag points to. It should probably verify the actual
-## tag instead. See corresponding TODO near
-## developer-meta-files/usr/libexec/developer-meta-files/git-helpers.bsh
-## function 'internal_git_verify_ref'.
+## TODO: forky: verify the tag object's own signature here. sq-git can't do
+## this yet, but will hopefully be able to in Forky. See matching TODO at
+## developer-meta-files/usr/bin/dm-packaging-helper-script function
+## 'internal_git_verify_ref'.
 make_git_tag_verify() {
   make_function_run make_git_tag_shared
   #make_log_and_run git verify-tag -- "$make_git_tag_version_number"
