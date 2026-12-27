@@ -43,7 +43,7 @@ def deb_component(name, version=None, scope=None):
     )
 
 
-def reuse_used_licenses():
+def reuse_license_expressions():
     ## Match make-helper-one.bsh reuse-lint detection: a regular REUSE.toml OR
     ## .reuse/dep5 file (isfile mirrors the shell's 'test -f').
     if not (os.path.isfile("REUSE.toml") or os.path.isfile(".reuse/dep5")):
@@ -61,15 +61,23 @@ def reuse_used_licenses():
             "sbom-cyclonedx.py: 'reuse lint --json' produced no parseable output "
             f"(exit {result.returncode}): {result.stderr.strip()}"
         )
-    return sorted(set(report["summary"]["used_licenses"]))
+    ## Not summary.used_licenses: it is a flat id list, which loses the 'WITH' and
+    ## 'OR' of the per-file expressions.
+    return sorted(
+        {
+            expression["value"]
+            for covered_file in report["files"]
+            for expression in covered_file["spdx_expressions"]
+        }
+    )
 
 
 def used_licenses_expression():
-    ## FIXME: summary.used_licenses is a flat SPDX-id list, so a
-    ## "GPL-2.0-only WITH Classpath-exception-2.0" is split into two symbols
-    ## and re-joined as an invalid "<exception> AND <license>". A faithful
-    ## expression needs reuse's per-file license data, not the summary.
-    return " AND ".join(reuse_used_licenses())
+    ## Parentheses keep an 'OR' inside one expression from binding to the others.
+    return " AND ".join(
+        f"({expression})" if " " in expression else expression
+        for expression in reuse_license_expressions()
+    )
 
 
 def main():
