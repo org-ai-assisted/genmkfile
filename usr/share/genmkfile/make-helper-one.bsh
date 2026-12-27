@@ -1627,6 +1627,8 @@ make_deb_pkg_build_shared() {
   ## skip this target. make_get_variables already rejected a malformed /
   ## binary-package-less control, so an empty list here always means a
   ## well-formed package that simply produces nothing for this target arch.
+  ## This includes builds without cowbuilder: do NOT fall through to the native
+  ## debuild, it would report success for a package of an unrequested arch.
   if [ "${#make_package_debs_files_list[@]}" -eq 0 ]; then
     make_output_info "Skipping build for target architecture '${target_architecture}': debian/control declares no binary package for it."
     return 0
