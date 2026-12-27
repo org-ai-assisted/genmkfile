@@ -994,6 +994,17 @@ genmkfile git-push
    make_git_push_remotes to refs that exist locally; genmkfile errors
    out on a missing branch or remote.
 
+genmkfile git-push-refspecs
+   Atomic push of exactly the given objects to each listed remote, in
+   parallel. No local branch or tag name is looked up, so a caller that
+   verified an object knows that this object is what gets pushed.
+   Environment variables:
+     make_git_push_refspecs       space-separated list of
+                                  FULL_OBJECT_ID:refs/heads/BRANCH and
+                                  FULL_OBJECT_ID:refs/tags/TAG (required)
+     make_git_push_remotes        space-separated remote list (unset -> origin)
+     make_git_tag_push_cache_dir  cache root for skip-already-pushed (unset -> no cache)
+
 genmkfile git-tag-show-latest
    Echo the most recent git tag to stdout.
 
@@ -2716,7 +2727,6 @@ make_git_tag_shared() {
       exit_with_error 1 "package is '${make_source_package_name}' but variable make_git_tag_sign_appendix is empty."
     fi
   fi
-  [ -n "${make_git_push_remotes:-}" ] || make_git_push_remotes="origin"
   make_git_tag_shared_done="true"
 }
 
@@ -2760,7 +2770,7 @@ make_git_tag_sign() {
 ## TODO: forky: verify the tag object's own signature here. sq-git can't do
 ## this yet, but will hopefully be able to in Forky. See matching TODO at
 ## developer-meta-files/usr/bin/dm-packaging-helper-script function
-## 'internal_git_verify_ref'.
+## 'internal_git_verify_object'.
 make_git_tag_verify() {
   make_function_run make_git_tag_shared
   #make_log_and_run git verify-tag -- "$make_git_tag_version_number"
@@ -2889,85 +2899,87 @@ git_tag_push_cache_write() {
   append-once "${cache_file}" "${remote_url}:${tag}:${sha}"
 }
 
-## Args: <remote> <branch>... [-- <tag>...]. With no '--'/tags it pushes only
-## the given branches. A branch already at the remote tip (per its tracking
-## ref) is skipped.
+## Args: <remote> <refspec>...
+## refspec: FULL_OBJECT_ID:refs/heads/BRANCH or FULL_OBJECT_ID:refs/tags/TAG.
+## A branch already at the remote tip (per its tracking ref) is skipped.
 git_push_to_remote() {
-  local remote branch tag tag_sha local_sha tracking_ref arg sep_seen
-  local -a branches tags tags_to_push refspecs
+  local remote refspec object_id destination branch tag commit tracking_ref
+  local -a push_refspecs pushed_tags
 
   remote="$1"
   shift
 
-  branches=()
-  tags=()
-  sep_seen='false'
-  for arg in "$@"; do
-    if [ "${arg}" = '--' ]; then
-      sep_seen='true'
-      continue
-    fi
-    if [ "${sep_seen}" = 'true' ]; then
-      tags+=( "${arg}" )
-    else
-      branches+=( "${arg}" )
-    fi
+  push_refspecs=()
+  ## Each entry: <tag>:<commit>
+  pushed_tags=()
+  for refspec in "$@"; do
+    object_id="${refspec%%:*}"
+    destination="${refspec#*:}"
+    commit="$(git rev-parse --verify "${object_id}^{commit}")"
+    case "${destination}" in
+      refs/heads/*)
+        branch="${destination#refs/heads/}"
+        tracking_ref="refs/remotes/${remote}/${branch}"
+        if git show-ref --verify --quiet -- "${tracking_ref}" \
+            && [ "$(git rev-parse --verify "${tracking_ref}^{commit}")" = "${commit}" ]; then
+          make_output_cached "branch '${branch}' (${commit:0:12}) already at remote '${remote}' tip"
+          continue
+        fi
+        ;;
+      refs/tags/*)
+        tag="${destination#refs/tags/}"
+        if git_tag_push_cache_check "${remote}" "${tag}" "${commit}"; then
+          make_output_cached "tag '${tag}' (${commit:0:12}) already pushed to '${remote}'"
+          continue
+        fi
+        pushed_tags+=( "${tag}:${commit}" )
+        ;;
+    esac
+    ## '^{object}' because git push would prefer a branch or tag named like the
+    ## bare object id.
+    push_refspecs+=( "${object_id}^{object}:${destination}" )
   done
 
-  tags_to_push=()
-  for tag in "${tags[@]}"; do
-    tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
-    if git_tag_push_cache_check "${remote}" "${tag}" "${tag_sha}"; then
-      make_output_cached "tag '${tag}' (${tag_sha:0:12}) already pushed to '${remote}'"
-    else
-      tags_to_push+=( "${tag}" )
-    fi
-  done
-
-  refspecs=()
-  for branch in "${branches[@]}"; do
-    local_sha="$(git rev-parse --verify "refs/heads/${branch}^{commit}")"
-    tracking_ref="refs/remotes/${remote}/${branch}"
-    if git show-ref --verify --quiet -- "${tracking_ref}" \
-        && [ "$(git rev-parse --verify "${tracking_ref}^{commit}")" = "${local_sha}" ]; then
-      make_output_cached "branch '${branch}' (${local_sha:0:12}) already at remote '${remote}' tip"
-      continue
-    fi
-    refspecs+=( "refs/heads/${branch}:refs/heads/${branch}" )
-  done
-  for tag in "${tags_to_push[@]}"; do
-    refspecs+=( "refs/tags/${tag}:refs/tags/${tag}" )
-  done
-
-  if [ "${#refspecs[@]}" -eq 0 ]; then
+  if [ "${#push_refspecs[@]}" -eq 0 ]; then
     make_output_cached "nothing to push to '${remote}' (all branches at remote tip, all tags cached)"
     return 0
   fi
 
-  make_log_and_run git push --atomic --porcelain -- "${remote}" "${refspecs[@]}"
+  ## 'push.followTags' and 'push.recurseSubmodules' in the user's git config must
+  ## not add refs that are not listed.
+  make_log_and_run git push --atomic --porcelain --no-follow-tags --recurse-submodules=no \
+    -- "${remote}" "${push_refspecs[@]}"
 
-  for tag in "${tags_to_push[@]}"; do
-    tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
-    git_tag_push_cache_write "${remote}" "${tag}" "${tag_sha}"
+  for tag in "${pushed_tags[@]}"; do
+    ## A tag name cannot contain ':'.
+    git_tag_push_cache_write "${remote}" "${tag%%:*}" "${tag#*:}"
   done
 }
 
-make_git_push_shared() {
-  local mode branch remote tag tags_at_tip current_branch unique_tags_raw
-  local -a branches remotes all_tags unique_tags tags_report_maybe
-  local -A push_label=()
+## Sets: refspecs
+make_git_push_read_refspecs() {
+  local refspec
 
-  # shellcheck source=../../../../helper-scripts/usr/libexec/helper-scripts/parallel.bsh
-  source "${HELPER_SCRIPTS_PATH:-}/usr/libexec/helper-scripts/parallel.bsh"
+  ## Fold newlines to spaces so we can support newline-separated values too.
+  read -r -a refspecs <<< "${make_git_push_refspecs//$'\n'/ }"
+  [ "${#refspecs[@]}" -gt 0 ] \
+    || exit_with_error 1 "make_git_push_refspecs parses to an empty list (whitespace-only?)."
+  for refspec in "${refspecs[@]}"; do
+    ## Full object ids only (SHA-1 or SHA-256): an abbreviated id or a name
+    ## would be looked up again at push time.
+    [[ "${refspec}" =~ ^([0-9a-f]{40}|[0-9a-f]{64}):refs/(heads|tags)/[^:]+$ ]] \
+      || exit_with_error 1 "invalid entry '${refspec}' in make_git_push_refspecs."
+    git check-ref-format "${refspec#*:}" \
+      || exit_with_error 1 "invalid destination in entry '${refspec}' in make_git_push_refspecs."
+  done
+}
 
-  make_require git
-  make_require append-once
+## Sets: refspecs
+make_git_push_resolve_refspecs() {
+  local mode branch commit tags_at_tip current_branch refspecs_raw
+  local -a branches tag_refspecs
 
-  mode="${1:-}"
-
-  if [ "${mode}" = 'with-tags' ]; then
-    make_function_run make_git_tag_shared
-  fi
+  mode="$1"
 
   if [ -n "${make_git_push_branches:-}" ]; then
     ## Fold newlines to spaces so we can support newline-separated values too.
@@ -2985,6 +2997,41 @@ make_git_push_shared() {
     branches=( "${current_branch}" )
   fi
 
+  refspecs=()
+  tag_refspecs=()
+  for branch in "${branches[@]}"; do
+    commit="$(git rev-parse --verify "refs/heads/${branch}^{commit}")"
+    refspecs+=( "${commit}:refs/heads/${branch}" )
+    [ "${mode}" = 'with-tags' ] || continue
+    tags_at_tip="$(git for-each-ref --points-at="${commit}" --format='%(objectname):%(refname)' refs/tags)"
+    [ -n "${tags_at_tip}" ] \
+      || exit_with_error 1 "no tag at tip of branch '${branch}'; create a signed tag at the tip before pushing."
+    mapfile -t -O "${#tag_refspecs[@]}" tag_refspecs <<< "${tags_at_tip}"
+  done
+
+  ## Two branches at the same commit list the same tags.
+  refspecs_raw="$(printf "%s\n" "${refspecs[@]}" "${tag_refspecs[@]}" | sort --unique)"
+  mapfile -t refspecs <<< "${refspecs_raw}"
+}
+
+make_git_push_shared() {
+  local mode remote
+  local -a refspecs remotes
+  local -A push_label=()
+
+  # shellcheck source=../../../../helper-scripts/usr/libexec/helper-scripts/parallel.bsh
+  source "${HELPER_SCRIPTS_PATH:-}/usr/libexec/helper-scripts/parallel.bsh"
+
+  make_require git
+  make_require append-once
+
+  mode="$1"
+
+  if [ "${mode}" = 'with-tags' ]; then
+    make_function_run make_git_tag_shared
+  fi
+
+  [ -n "${make_git_push_remotes:-}" ] || make_git_push_remotes="origin"
   ## Fold newlines to spaces so we can support newline-separated values too.
   read -r -a remotes <<< "${make_git_push_remotes//$'\n'/ }"
   [ "${#remotes[@]}" -gt 0 ] \
@@ -2994,43 +3041,28 @@ make_git_push_shared() {
       || exit_with_error 1 "remote '${remote}' (from make_git_push_remotes) does not exist in this repo."
   done
 
-  if [ "${mode}" = 'with-tags' ]; then
-    all_tags=()
-    for branch in "${branches[@]}"; do
-      tags_at_tip="$(git tag --points-at "refs/heads/${branch}")"
-      [ -n "${tags_at_tip}" ] \
-        || exit_with_error 1 "no tag at tip of branch '${branch}'; create a signed tag at the tip before pushing."
-      while IFS= read -r tag; do
-        [ -n "${tag}" ] || continue
-        all_tags+=( "${tag}" )
-      done <<< "${tags_at_tip}"
-    done
-
-    unique_tags_raw="$(printf "%s\n" "${all_tags[@]}" | sort --unique)"
-    mapfile -t unique_tags <<< "${unique_tags_raw}"
-
-    for remote in "${remotes[@]}"; do
-      git_push_to_remote "${remote}" "${branches[@]}" -- "${unique_tags[@]}" &
-      ## push_label is consumed by name in 'parallel_wait push_label'.
-      # shellcheck disable=SC2034
-      push_label[$!]="${remote}"
-    done
-    tags_report_maybe=" tags=[${unique_tags[*]}]"
+  ## Resolved once, before the parallel pushes: every remote gets the same
+  ## objects even if a branch or tag moves meanwhile.
+  refspecs=()
+  if [ "${mode}" = 'refspecs' ]; then
+    make_git_push_read_refspecs
   else
-    for remote in "${remotes[@]}"; do
-      git_push_to_remote "${remote}" "${branches[@]}" &
-      # shellcheck disable=SC2034
-      push_label[$!]="${remote}"
-    done
-    tags_report_maybe=''
+    make_git_push_resolve_refspecs "${mode}"
   fi
+
+  for remote in "${remotes[@]}"; do
+    git_push_to_remote "${remote}" "${refspecs[@]}" &
+    ## push_label is consumed by name in 'parallel_wait push_label'.
+    # shellcheck disable=SC2034
+    push_label[$!]="${remote}"
+  done
 
   # shellcheck disable=SC2154
   if ! parallel_wait push_label; then
-    exit_with_error 1 "atomic push failed: branches=[${branches[*]}]${tags_report_maybe} remote(s)=[${parallel_failures[*]}]"
+    exit_with_error 1 "atomic push failed: refspecs=[${refspecs[*]}] remote(s)=[${parallel_failures[*]}]"
   fi
 
-  make_output_info "atomic push succeeded: branches=[${branches[*]}]${tags_report_maybe} remotes=[${remotes[*]}]"
+  make_output_info "atomic push succeeded: refspecs=[${refspecs[*]}] remotes=[${remotes[*]}]"
 }
 
 make_git_tag_push() {
@@ -3039,6 +3071,12 @@ make_git_tag_push() {
 
 make_git_push() {
   make_function_run make_git_push_shared without-tags
+}
+
+make_git_push_refspecs() {
+  [ -n "${make_git_push_refspecs:-}" ] \
+    || exit_with_error 1 "make_git_push_refspecs is not set."
+  make_function_run make_git_push_shared refspecs
 }
 
 make_git_tag_show_latest() {
@@ -3247,7 +3285,7 @@ if was_executed "${BASH_SOURCE[0]}"; then
     case "${__arg}" in
     '' | help | test | --)
       ;;
-    git-push | git-tag-push)
+    git-push | git-push-refspecs | git-tag-push)
       __git_only=true
       ;;
     deb-build-dep | deb-run-dep | deb-all-dep | \
