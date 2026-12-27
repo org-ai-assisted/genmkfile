@@ -834,7 +834,7 @@ genmkfile manpages
 genmkfile sbom
    Create a source-level software bill of materials in CycloneDX format for each
    binary package in debian/control. Written to
-   \${dist_sbom_archive_dir} (default \"\${HOME}/sourcesown/dist-sbom\") as
+   \${dist_sbom_packages_dir} (default \"\${HOME}/sourcesown/dist-sbom-packages\") as
    pkg-name_version_source.cdx.json, never into the source tree.
 
 genmkfile uch
@@ -1406,7 +1406,7 @@ make_sbom() {
   fi
 
   ## Same variable and default as dm-packaging-helper-script pkg_sbom_archive.
-  sbom_dir="${dist_sbom_archive_dir:-${HOME}/sourcesown/dist-sbom}"
+  sbom_dir="${dist_sbom_packages_dir:-${HOME}/sourcesown/dist-sbom-packages}"
   mkdir --parents -- "${sbom_dir}"
 
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
@@ -1426,7 +1426,7 @@ make_sbom() {
 
     ## '_source' cannot collide with the '_<arch>' names dm-sbom-archive writes
     ## into the same directory. Epoch stripped, as in .deb file names.
-    sbom_out="${sbom_dir}/${binpkg_name}_${pkg_version##*:}_source.cdx.json"
+    sbom_out="${sbom_dir}/${binpkg_name}_${pkg_version#*:}_source.cdx.json"
     ## dm-sbom-archive gitignores '.dm-sbom-stage.*'.
     sbom_tmp="${sbom_dir}/.dm-sbom-stage.${binpkg_name}_source"
     DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
