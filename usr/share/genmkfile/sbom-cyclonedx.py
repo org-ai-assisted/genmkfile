@@ -61,6 +61,13 @@ def reuse_license_expressions():
             "sbom-cyclonedx.py: 'reuse lint --json' produced no parseable output "
             f"(exit {result.returncode}): {result.stderr.strip()}"
         )
+    ## A file without license information is absent from the expressions, so the
+    ## declaration would look complete without it.
+    if result.returncode != 0:
+        sys.exit(
+            "sbom-cyclonedx.py: the source tree is not REUSE compliant "
+            f"(exit {result.returncode}), run 'reuse lint' for details."
+        )
     ## Not summary.used_licenses: it is a flat id list, which loses the 'WITH' and
     ## 'OR' of the per-file expressions.
     return sorted(
