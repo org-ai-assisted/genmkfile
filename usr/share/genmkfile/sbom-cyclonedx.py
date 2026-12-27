@@ -117,6 +117,11 @@ def main():
                 acknowledgement=LicenseAcknowledgement.DECLARED,
             )
         )
+        ## The expression covers the whole source tree, not only the files of this
+        ## binary package.
+        root.properties.add(
+            Property(name="genmkfile:sbom:license-scope", value="source-tree")
+        )
     if section:
         root.properties.add(Property(name="section", value=section))
 
