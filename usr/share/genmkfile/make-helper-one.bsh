@@ -832,8 +832,10 @@ genmkfile manpages
    Create man pages from the man source folder. Output is stored in auto-generated-man-pages folder.
 
 genmkfile sbom
-   Create software bill of materials files in CycloneDX format for each binary
-   package in debian/control.
+   Create a source-level software bill of materials in CycloneDX format for each
+   binary package in debian/control. Written to
+   \${dist_sbom_archive_dir} (default \"\${HOME}/sourcesown/dist-sbom\") as
+   pkg-name_version_source.cdx.json, never into the source tree.
 
 genmkfile uch
    Create a changelog.upstream file pointing to git history.
@@ -1377,13 +1379,13 @@ make_manpages() {
   shopt -u globstar dotglob nullglob
 }
 
-## TODO: Consider carefully whether "source SBOMs" make sense at all. They may
-## simply result in confusion.
+## Write one source-level SBOM per binary package in debian/control to the SBOM
+## archive. Never written into the source tree: a committed copy goes stale on the
+## next version bump.
 make_sbom() {
   local control_file pkg_version pkg_source_date_epoch pkg_section \
     package_list binpkg_name binpkg_section raw_dep_lines_str dep_lines_str \
-    sbom_tag sbom_src sbom_tmp sbom_license_tmp sbom_license_id sbom_uses_reuse \
-    is_multi_package raw_build_depends_str build_dep_lines_str
+    sbom_dir sbom_out sbom_tmp raw_build_depends_str build_dep_lines_str
 
   make_require grep-dctrl dpkg-parsechangelog python3
 
@@ -1398,38 +1400,14 @@ make_sbom() {
   raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${control_file}" || true)"
   build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
-  sbom_uses_reuse="false"
-  ## Match sbom-cyclonedx.py reuse detection: REUSE.toml OR .reuse/dep5. Both
-  ## guarantee 'reuse' before the generator invokes it, and both get the SPDX
-  ## sidecar below.
+  ## Match sbom-cyclonedx.py reuse detection: REUSE.toml OR .reuse/dep5.
   if [ -f 'REUSE.toml' ] || [ -f '.reuse/dep5' ]; then
-    sbom_uses_reuse="true"
     make_require reuse
   fi
 
-  is_multi_package="false"
-  if make_pkgfiles_multi_package; then
-    is_multi_package="true"
-  fi
-
-  mkdir --parents -- usr/share/sbom
-
-  ## Compute the SBOM SPDX license expression ONCE, from the pristine tree
-  ## (usr/share/sbom still empty), and reuse it for every SBOM document and its
-  ## .license sidecar. Computing it per-file AFTER a .cdx.json is written lets a
-  ## 'usr/share/sbom/**' REUSE annotation match the new file and leak its
-  ## license, diverging the sidecar from the document and breaking idempotency /
-  ## 'reuse lint'.
-  sbom_license_id=""
-  if [ "${sbom_uses_reuse}" = "true" ]; then
-    sbom_license_id="$("${GENMKFILE_PATH}/sbom-cyclonedx.py" --print-license-expression)"
-    ## The single-package .license sidecar REQUIRES an id. Fail closed BEFORE
-    ## writing any SBOM, so an empty-license tree never leaves an orphaned,
-    ## uncovered .cdx.json behind.
-    if [ "${is_multi_package}" = "false" ] && [ -z "${sbom_license_id}" ]; then
-      exit_with_error 1 "${FUNCNAME[0]}: REUSE tree declared no used licenses; cannot write SBOM .license sidecar."
-    fi
-  fi
+  ## Same variable and default as dm-packaging-helper-script pkg_sbom_archive.
+  sbom_dir="${dist_sbom_archive_dir:-${HOME}/sourcesown/dist-sbom}"
+  mkdir --parents -- "${sbom_dir}"
 
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
   while IFS= read -r binpkg_name; do
@@ -1446,31 +1424,17 @@ make_sbom() {
     binpkg_section="$(grep-dctrl --field=Package --exact-match "${binpkg_name}" --show-field=Section --no-field-names "${control_file}")"
     [ -n "${binpkg_section}" ] || binpkg_section="${pkg_section}"
 
-    sbom_tag=""
-    if [ "${is_multi_package}" = "true" ]; then
-      sbom_tag="#${binpkg_name}"
-    fi
-    sbom_src="usr/share/sbom/${binpkg_name}.cdx.json${sbom_tag}"
-
-    sbom_tmp="usr/share/sbom/${binpkg_name}.cdx.json.new"
+    ## '_source' cannot collide with the '_<arch>' names dm-sbom-archive writes
+    ## into the same directory. Epoch stripped, as in .deb file names.
+    sbom_out="${sbom_dir}/${binpkg_name}_${pkg_version##*:}_source.cdx.json"
+    ## dm-sbom-archive gitignores '.dm-sbom-stage.*'.
+    sbom_tmp="${sbom_dir}/.dm-sbom-stage.${binpkg_name}_source"
     DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
       VERSION="${pkg_version}" SECTION="${binpkg_section}" \
       SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
-      SBOM_LICENSE_EXPRESSION="${sbom_license_id}" \
       "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_tmp}"
-    mv -f -- "${sbom_tmp}" "${sbom_src}"
-    make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
-
-    if [ "${sbom_uses_reuse}" = "true" ] && [ "${is_multi_package}" = "false" ]; then
-      ## Sidecar SPDX id is the pristine-tree expression computed above -- the
-      ## SAME value the SBOM document declares, never a hard-coded literal.
-      sbom_license_tmp="${sbom_src}.license.new"
-      ## FIXME: Email needs to be different for Kicksecure vs. Whonix packages.
-      printf '%s\n' "SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>
-SPDX-License-Identifier: ${sbom_license_id}" > "${sbom_license_tmp}"
-      mv -f -- "${sbom_license_tmp}" "${sbom_src}.license"
-      make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}.license"
-    fi
+    mv --force --no-target-directory -- "${sbom_tmp}" "${sbom_out}"
+    make_output_info "${FUNCNAME[0]}: wrote ${sbom_out}"
   done <<< "${package_list}"
 }
 

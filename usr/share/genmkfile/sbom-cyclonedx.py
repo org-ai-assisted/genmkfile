@@ -73,14 +73,6 @@ def used_licenses_expression():
 
 
 def main():
-    ## '--print-license-expression': emit the tree's SPDX license expression
-    ## (consumed by the make-helper-one.bsh SBOM .license sidecar) and nothing
-    ## else, so the sidecar and this SBOM document declare the SAME
-    ## source-derived id instead of a hard-coded literal.
-    if "--print-license-expression" in sys.argv[1:]:
-        print(used_licenses_expression())
-        return
-
     binpkg = os.environ["BINPKG"]
     version = os.environ["VERSION"]
     ## Split on any whitespace: a Debian package name cannot contain whitespace,
@@ -102,12 +94,7 @@ def main():
     root = deb_component(binpkg, version)
     bom.metadata.component = root
 
-    ## Prefer the expression the caller (make_sbom) computed from the pristine
-    ## tree, so the SBOM document and its .license sidecar share one value and
-    ## cannot diverge; fall back to computing it for a standalone invocation.
-    license_expression = os.environ.get("SBOM_LICENSE_EXPRESSION")
-    if license_expression is None:
-        license_expression = used_licenses_expression()
+    license_expression = used_licenses_expression()
     if license_expression:
         root.licenses.add(
             LicenseExpression(
