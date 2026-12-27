@@ -2849,7 +2849,7 @@ make_git_verify() {
 ##
 ## Layout:
 ##   ${make_git_tag_push_cache_dir}/<repo>/<remote>.txt
-##   Each line: <remote-url>:<tag>:<full-40-char-commit-sha>
+##   Each line: <remote-url>:<tag>:<full object id of the tag>
 ##
 ## Including the remote URL in each line invalidates on 'git remote
 ## set-url' (stale entries stay in the file but won't match the new
@@ -2903,36 +2903,35 @@ git_tag_push_cache_write() {
 ## refspec: FULL_OBJECT_ID:refs/heads/BRANCH or FULL_OBJECT_ID:refs/tags/TAG.
 ## A branch already at the remote tip (per its tracking ref) is skipped.
 git_push_to_remote() {
-  local remote refspec object_id destination branch tag commit tracking_ref
+  local remote refspec object_id destination branch tag tracking_ref
   local -a push_refspecs pushed_tags
 
   remote="$1"
   shift
 
   push_refspecs=()
-  ## Each entry: <tag>:<commit>
+  ## Each entry: <tag>:<object id>
   pushed_tags=()
   for refspec in "$@"; do
     object_id="${refspec%%:*}"
     destination="${refspec#*:}"
-    commit="$(git rev-parse --verify "${object_id}^{commit}")"
     case "${destination}" in
       refs/heads/*)
         branch="${destination#refs/heads/}"
         tracking_ref="refs/remotes/${remote}/${branch}"
         if git show-ref --verify --quiet -- "${tracking_ref}" \
-            && [ "$(git rev-parse --verify "${tracking_ref}^{commit}")" = "${commit}" ]; then
-          make_output_cached "branch '${branch}' (${commit:0:12}) already at remote '${remote}' tip"
+            && [ "$(git rev-parse --verify "${tracking_ref}^{commit}")" = "${object_id}" ]; then
+          make_output_cached "branch '${branch}' (${object_id:0:12}) already at remote '${remote}' tip"
           continue
         fi
         ;;
       refs/tags/*)
         tag="${destination#refs/tags/}"
-        if git_tag_push_cache_check "${remote}" "${tag}" "${commit}"; then
-          make_output_cached "tag '${tag}' (${commit:0:12}) already pushed to '${remote}'"
+        if git_tag_push_cache_check "${remote}" "${tag}" "${object_id}"; then
+          make_output_cached "tag '${tag}' (${object_id:0:12}) already pushed to '${remote}'"
           continue
         fi
-        pushed_tags+=( "${tag}:${commit}" )
+        pushed_tags+=( "${tag}:${object_id}" )
         ;;
     esac
     ## '^{object}' because git push would prefer a branch or tag named like the
@@ -2958,17 +2957,29 @@ git_push_to_remote() {
 
 ## Sets: refspecs
 make_git_push_read_refspecs() {
-  local refspec
+  local refspec object_id object_type
 
   ## Fold newlines to spaces so we can support newline-separated values too.
   read -r -a refspecs <<< "${make_git_push_refspecs//$'\n'/ }"
   [ "${#refspecs[@]}" -gt 0 ] \
     || exit_with_error 1 "make_git_push_refspecs parses to an empty list (whitespace-only?)."
   for refspec in "${refspecs[@]}"; do
-    ## Full object ids only (SHA-1 or SHA-256): an abbreviated id or a name
+    case "${refspec}" in
+      *:refs/heads/*)
+        object_type='commit'
+        ;;
+      *:refs/tags/*)
+        object_type='object'
+        ;;
+      *)
+        exit_with_error 1 "invalid destination in entry '${refspec}' in make_git_push_refspecs."
+        ;;
+    esac
+    ## Only a full object id resolves to itself. An abbreviated id or a name
     ## would be looked up again at push time.
-    [[ "${refspec}" =~ ^([0-9a-f]{40}|[0-9a-f]{64}):refs/(heads|tags)/[^:]+$ ]] \
-      || exit_with_error 1 "invalid entry '${refspec}' in make_git_push_refspecs."
+    object_id="${refspec%%:*}"
+    [ "$(git rev-parse --verify --quiet --end-of-options "${object_id}^{${object_type}}")" = "${object_id}" ] \
+      || exit_with_error 1 "not a full ${object_type} id in entry '${refspec}' in make_git_push_refspecs."
     git check-ref-format "${refspec#*:}" \
       || exit_with_error 1 "invalid destination in entry '${refspec}' in make_git_push_refspecs."
   done
@@ -3015,7 +3026,7 @@ make_git_push_resolve_refspecs() {
 }
 
 make_git_push_shared() {
-  local mode remote
+  local mode remote duplicate_destinations
   local -a refspecs remotes
   local -A push_label=()
 
@@ -3049,6 +3060,12 @@ make_git_push_shared() {
   else
     make_git_push_resolve_refspecs "${mode}"
   fi
+
+  ## git push rejects this itself, but only if neither entry is skipped as
+  ## already pushed.
+  duplicate_destinations="$(printf "%s\n" "${refspecs[@]#*:}" | sort | uniq --repeated)"
+  [ -z "${duplicate_destinations}" ] \
+    || exit_with_error 1 "more than one object for the same destination: '${duplicate_destinations}'"
 
   for remote in "${remotes[@]}"; do
     git_push_to_remote "${remote}" "${refspecs[@]}" &
