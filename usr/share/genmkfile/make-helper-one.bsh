@@ -2965,6 +2965,9 @@ make_git_push_read_refspecs() {
     || exit_with_error 1 "make_git_push_refspecs parses to an empty list (whitespace-only?)."
   for refspec in "${refspecs[@]}"; do
     case "${refspec}" in
+      :*)
+        exit_with_error 1 "no object id in entry '${refspec}' in make_git_push_refspecs."
+        ;;
       *:refs/heads/*)
         object_type='commit'
         ;;
