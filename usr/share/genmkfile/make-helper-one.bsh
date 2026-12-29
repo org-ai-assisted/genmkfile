@@ -1913,20 +1913,25 @@ sudo genmkfile deb-all-dep"
 }
 
 ## Args: <file>...
-## Sign with debsign, then verify. debsign also signs the .dsc and .buildinfo files
+## Sign with debsign. It also signs the .dsc and .buildinfo files
 ## that a .changes file lists, and updates their checksums in it.
 make_deb_sign_files() {
-  local file
-  make_require debsign sq
+  make_require debsign dscverify sq
   deb_variables_check
   make_output_info "make_debsign_opts: '${make_debsign_opts:-}' | whoami: '$(whoami)' | DEBEMAIL: '${DEBEMAIL}'"
   ## --no-re-sign: the .changes files of all architectures list the same .dsc. A
-  ## second signature on it would invalidate the checksum in the earlier ones.
+  ## second signature on it would invalidate the checksum in the earlier ones. Last,
+  ## so that $make_debsign_opts cannot override it.
   ##
   ## $make_debsign_opts is intentionally unquoted: user-supplied
   ## flags like '-p <program>' must split into argv slots.
   # shellcheck disable=SC2086
-  make_log_and_run debsign --no-re-sign ${make_debsign_opts:-} "$@"
+  make_log_and_run debsign ${make_debsign_opts:-} --no-re-sign "$@"
+}
+
+## Args: <file>...
+make_deb_verify_signatures() {
+  local file
   for file in "$@"; do
     make_log_and_run sq verify --signer-email "${DEBEMAIL}" --cleartext "${file}"
   done
@@ -1935,7 +1940,7 @@ make_deb_sign_files() {
 ## Must run once, after the builds for all architectures: each build writes the
 ## shared .dsc again, unsigned.
 make_deb_sign() {
-  local file_prefix
+  local file_prefix file
   local -a changes_files
   if [ "${make_use_debsign:-}" != "true" ]; then
     make_output_info "make_use_debsign is not 'true' - not signing."
@@ -1950,6 +1955,11 @@ make_deb_sign() {
     return 0
   fi
   make_deb_sign_files "${changes_files[@]}"
+  make_deb_verify_signatures "${file_prefix}.dsc" "${file_prefix}"_*.buildinfo "${changes_files[@]}"
+  ## Checksums only, the signatures are verified above.
+  for file in "${changes_files[@]}"; do
+    make_log_and_run dscverify --no-sig-check "${file}"
+  done
 }
 
 ## Sign a throwaway file, to find a missing key before a build.
@@ -1959,6 +1969,7 @@ make_deb_sign_check() {
   test_file="${genmkfile_temp_dir}/sign-check.dsc"
   printf '%s\n' "Source: sign-check" "Maintainer: ${DEBFULLNAME} <${DEBEMAIL}>" > "${test_file}"
   make_deb_sign_files "${test_file}"
+  make_deb_verify_signatures "${test_file}"
 }
 
 make_lintian_on_warning() {
