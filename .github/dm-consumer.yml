@@ -26,5 +26,7 @@ dist-ai-tests:
   ## the sbom_reproducible suite drives that real code and FATALs without them.
   ## reuse backs 'genmkfile sbom' REUSE license discovery (make_sbom's make_require
   ## reuse); the sbom_archive_output suite FATALs without it.
-  apt-packages: "python3 safe-rm dpkg-dev debhelper moreutils rsync dctrl-tools bc strip-nondeterminism python3-cyclonedx-lib python3-packageurl reuse"
+  ## devscripts (debsign, dscverify) + sq back 'genmkfile deb-sign'; the deb_sign
+  ## suite signs with the real tools.
+  apt-packages: "python3 safe-rm dpkg-dev debhelper moreutils rsync dctrl-tools bc strip-nondeterminism python3-cyclonedx-lib python3-packageurl reuse devscripts sq"
   helper-scripts: true
