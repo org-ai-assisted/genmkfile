@@ -1848,6 +1848,8 @@ beforehand?"
       cowbuilder_debbuildopts+=" --host-arch ${target_architecture}"
     fi
 
+    ## --configfile first: pbuilder reads the options in order, so a setting in that
+    ## file would replace an option before it.
     # shellcheck disable=SC2086
     make_log_and_run \
       ${SUDO_TO_ROOT} \
@@ -1855,10 +1857,10 @@ beforehand?"
       ${COWBUILDER_PREFIX:-} \
       ${UNSHARE_PID_NS:-} \
       cowbuilder \
+      "${make_cowbuilder_config_file_arg[@]}" \
       --debbuildopts="${cowbuilder_debbuildopts}" \
       --architecture "${cowbuilder_chroot_architecture}" \
       "${cowbuilder_cross_opts[@]}" \
-      "${make_cowbuilder_config_file_arg[@]}" \
       --build "${make_main_dsc_file}" \
       --basepath "${base_folder}" \
       --buildplace "${cow_folder}" \
@@ -3159,7 +3161,7 @@ make_git_tag_show_latest() {
 }
 
 make_reprepro_shared() {
-  local package make_reprepro_codename_list make_reprepro_codename_item changes_file_absolute_path
+  local make_reprepro_codename_list make_reprepro_codename_item changes_file_absolute_path
 
   if [ "${make_reprepro_cmd}" = "add" ] && ! make_target_architecture_is_built; then
     return 0
@@ -3196,25 +3198,25 @@ make_reprepro_shared() {
       # shellcheck disable=SC2086
       make_log_and_run ${make_reprepro_wrapper} --ignore=wrongdistribution --ignore=surprisingarch include "${make_reprepro_codename_item}" "${changes_file_absolute_path}"
     else
-      for package in "${make_package_list[@]}"; do
-        # shellcheck disable=SC2086
-        make_log_and_run ${make_reprepro_wrapper} remove "${make_reprepro_codename_item}" "${package}"
-        # shellcheck disable=SC2086
-        make_log_and_run ${make_reprepro_wrapper} removesrc "${make_reprepro_codename_item}" "${package}"
-        ## Avoid the following issue during the next package "include".
-        # File "pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc" is already registered with different checksums!
-        # md5 expected: e6645bc3ef5cbb3769b8be0a008f8b01, got: 3142ef469a2bcab118dd772da437a80b
-        # sha1 expected: 154a00a18c2d60d4d10148abab5ce809e85cbe86, got: b6da54d5d481180adf5298cd031e7381bf7253ba
-        # sha256 expected: c5312451a92bda546a4d8e4331f835fecf1dbc07ebf99f21d67eab9e5082967d, got: 6a2f2d3aaba452659385a7727c246e45dfbb76af40a98278912a3a1d3c8563c8
-        # There have been errors!'
-        # shellcheck disable=SC2086
-        make_log_and_run ${make_reprepro_wrapper} deleteunreferenced
-        ## Results in:
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.debian.tar.xz
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1_all.deb
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5.orig.tar.xz
-      done
+      ## All packages in one call: with one call per package, a source package with
+      ## dozens of binary packages takes many minutes.
+      # shellcheck disable=SC2086
+      make_log_and_run ${make_reprepro_wrapper} remove "${make_reprepro_codename_item}" "${make_package_list[@]}"
+      # shellcheck disable=SC2086
+      make_log_and_run ${make_reprepro_wrapper} removesrcs "${make_reprepro_codename_item}" "${make_package_list[@]}"
+      ## Avoid the following issue during the next package "include".
+      # File "pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc" is already registered with different checksums!
+      # md5 expected: e6645bc3ef5cbb3769b8be0a008f8b01, got: 3142ef469a2bcab118dd772da437a80b
+      # sha1 expected: 154a00a18c2d60d4d10148abab5ce809e85cbe86, got: b6da54d5d481180adf5298cd031e7381bf7253ba
+      # sha256 expected: c5312451a92bda546a4d8e4331f835fecf1dbc07ebf99f21d67eab9e5082967d, got: 6a2f2d3aaba452659385a7727c246e45dfbb76af40a98278912a3a1d3c8563c8
+      # There have been errors!'
+      # shellcheck disable=SC2086
+      make_log_and_run ${make_reprepro_wrapper} deleteunreferenced
+      ## Results in:
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.debian.tar.xz
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1_all.deb
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5.orig.tar.xz
     fi
   done
 }
