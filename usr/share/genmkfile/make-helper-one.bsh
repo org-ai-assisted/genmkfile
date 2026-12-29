@@ -1831,16 +1831,21 @@ beforehand?"
     ## runs standalone it is unset and this expands to nothing, keeping
     ## unprivileged standalone builds working.
 
-    local cowbuilder_host_architecture_maybe
+    local cowbuilder_debbuildopts="-sa"
+    local -a cowbuilder_cross_opts=()
     if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
       ## --host-arch is, unintuitively, the architecture one is building a
       ## package FOR, not the architecture one is building ON (an artifact of
       ## compiler cross-build terminology). cowbuilder runs as the build host
       ## (--architecture ${cowbuilder_chroot_architecture} = host_architecture)
       ## and cross-produces the ${target_architecture} .deb via --host-arch.
-      cowbuilder_host_architecture_maybe="--host-arch ${target_architecture}"
-    else
-      cowbuilder_host_architecture_maybe=""
+      ##
+      ## --no-auto-cross, given twice: do not install a cross compiler and the C
+      ## library of the target. These packages compile nothing, and Debian has
+      ## neither for ports such as ppc64 and powerpc. pbuilder then no longer
+      ## passes --host-arch to dpkg-buildpackage itself.
+      cowbuilder_cross_opts=( --no-auto-cross --no-auto-cross --host-arch "${target_architecture}" )
+      cowbuilder_debbuildopts+=" --host-arch ${target_architecture}"
     fi
 
     # shellcheck disable=SC2086
@@ -1850,9 +1855,9 @@ beforehand?"
       ${COWBUILDER_PREFIX:-} \
       ${UNSHARE_PID_NS:-} \
       cowbuilder \
-      --debbuildopts="-sa" \
+      --debbuildopts="${cowbuilder_debbuildopts}" \
       --architecture "${cowbuilder_chroot_architecture}" \
-      ${cowbuilder_host_architecture_maybe} \
+      "${cowbuilder_cross_opts[@]}" \
       "${make_cowbuilder_config_file_arg[@]}" \
       --build "${make_main_dsc_file}" \
       --basepath "${base_folder}" \
