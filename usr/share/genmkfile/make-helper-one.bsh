@@ -877,13 +877,20 @@ genmkfile deb-all-dep-echo
    Echo the combined build + runtime dependencies.
 
 genmkfile deb-pkg-build
-   Create a deb, which will be stored in the parent folder.
+   Create a deb, which will be stored in the parent folder. Does not sign.
+
+genmkfile deb-sign
+   Sign the .changes, .buildinfo and .dsc files of all architectures, if
+   make_use_debsign=true.
+
+genmkfile deb-sign-check
+   Test if deb-sign would be able to sign.
 
 genmkfile deb-install
    Install deb from the parent folder.
 
 genmkfile deb-pkg
-   Combination of genmkfile deb-cleanup, dist, debdist, debdsc and deb-pkg-build.
+   Combination of genmkfile deb-cleanup, dist, debdist, debdsc, deb-pkg-build and deb-sign.
    Builds a .deb (or source package) from scratch.
 
 genmkfile deb-icup
@@ -1882,37 +1889,6 @@ sudo genmkfile deb-all-dep"
       "$@"
   fi
 
-  make_output_info "make_use_debsign: '${make_use_debsign:-}' | make_debsign_opts: '${make_debsign_opts:-}' | whoami: '$(whoami)' | DEBEMAIL: '${DEBEMAIL:-}'"
-  if [ "${make_use_debsign:-}" = "true" ]; then
-    make_require debsign sq
-    deb_variables_check
-
-    ## clearsign's $make_main_changes_file
-    ## $make_debsign_opts is intentionally unquoted: user-supplied
-    ## flags like '-k<keyid> --re-sign' must split into argv slots.
-    # shellcheck disable=SC2086
-    make_log_and_run debsign ${make_debsign_opts:-} "${make_main_changes_file}"
-
-    ## sanity test
-    #make_log_and_run gpg --verify "$make_main_changes_file"
-    make_log_and_run sq verify --signer-email "${DEBEMAIL}" --cleartext "${make_main_changes_file}"
-
-    #       ## Required, otherwise:
-    #       ## dpkg-source: error: unpack target exists: /tmp/tmp.n1V3KXmMtI
-    #       genmkfile_dpkg_source_test_extract_temp_dir="${genmkfile_temp_dir}/temp"
-    #       ## Sanity test.
-    #       ## Broken under Trixie, disabled. See:
-    #       ## https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1110172
-    #       ## TODO: consider re-enabling in Debian forky
-    #       make_log_and_run \
-    #         dpkg-source \
-    #            --require-strong-checksums \
-    #            --require-valid-signature \
-    #            --extract \
-    #            "$make_main_dsc_file" \
-    #            "${genmkfile_dpkg_source_test_extract_temp_dir}/"
-  fi
-
   for package in "${make_package_debs_files_list[@]}"; do
     if ! test -f "${package}"; then
       exit_with_error 1 "File '${package}' does not exist."
@@ -1934,6 +1910,66 @@ sudo genmkfile deb-all-dep"
       make_output_info "lintian not installed, skipping."
     fi
   fi
+}
+
+## Args: <file>...
+## Sign with debsign. It also signs the .dsc and .buildinfo files
+## that a .changes file lists, and updates their checksums in it.
+make_deb_sign_files() {
+  make_require debsign dscverify sq
+  deb_variables_check
+  make_output_info "make_debsign_opts: '${make_debsign_opts:-}' | whoami: '$(whoami)' | DEBEMAIL: '${DEBEMAIL}'"
+  ## --no-re-sign: the .changes files of all architectures list the same .dsc. A
+  ## second signature on it would invalidate the checksum in the earlier ones. Last,
+  ## so that $make_debsign_opts cannot override it.
+  ##
+  ## $make_debsign_opts is intentionally unquoted: user-supplied
+  ## flags like '-p <program>' must split into argv slots.
+  # shellcheck disable=SC2086
+  make_log_and_run debsign ${make_debsign_opts:-} --no-re-sign "$@"
+}
+
+## Args: <file>...
+make_deb_verify_signatures() {
+  local file
+  for file in "$@"; do
+    make_log_and_run sq verify --signer-email "${DEBEMAIL}" --cleartext "${file}"
+  done
+}
+
+## Must run once, after the builds for all architectures: each build writes the
+## shared .dsc again, unsigned.
+make_deb_sign() {
+  local file_prefix file
+  local -a changes_files
+  if [ "${make_use_debsign:-}" != "true" ]; then
+    make_output_info "make_use_debsign is not 'true' - not signing."
+    return 0
+  fi
+  file_prefix="${DISTDIR}/${make_source_package_name}_${make_pkg_version}${make_pkg_revision}"
+  shopt -s nullglob
+  changes_files=( "${file_prefix}"_*.changes )
+  shopt -u nullglob
+  if [ "${#changes_files[@]}" -eq 0 ]; then
+    make_output_info "No .changes file, nothing was built - not signing."
+    return 0
+  fi
+  make_deb_sign_files "${changes_files[@]}"
+  make_deb_verify_signatures "${file_prefix}.dsc" "${file_prefix}"_*.buildinfo "${changes_files[@]}"
+  ## Checksums only, the signatures are verified above.
+  for file in "${changes_files[@]}"; do
+    make_log_and_run dscverify --no-sig-check "${file}"
+  done
+}
+
+## Sign a throwaway file, to find a missing key before a build.
+make_deb_sign_check() {
+  local test_file
+  deb_variables_check
+  test_file="${genmkfile_temp_dir}/sign-check.dsc"
+  printf '%s\n' "Source: sign-check" "Maintainer: ${DEBFULLNAME} <${DEBEMAIL}>" > "${test_file}"
+  make_deb_sign_files "${test_file}"
+  make_deb_verify_signatures "${test_file}"
 }
 
 make_lintian_on_warning() {
