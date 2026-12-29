@@ -1626,16 +1626,13 @@ make_debhelper_token_check() {
   [ "${nullglob_was_set}" = "true" ] || shopt -u nullglob
 }
 
-make_deb_pkg_build_shared() {
-  local cow_folder base_folder package cowbuilder_chroot_architecture
-  local -a make_cowbuilder_config_file_arg=()
-
-  ## See if we even need to do a build.
+## Returns 1 if there is no build, and so no .changes file, for $target_architecture.
+make_target_architecture_is_built() {
   # shellcheck disable=SC2154 ## first_arch is exported by make-helper.bsh
   if [ "${all_target_debs_are_arch_all}" = 'true' ] \
     && ! [ "${target_architecture}" = "${first_arch}" ]; then
     make_output_info "Skipping build because all binaries built by this package are arch-all and they have already been built."
-    return 0
+    return 1
   fi
 
   ## No binary package is produced for this target architecture because
@@ -1649,6 +1646,15 @@ make_deb_pkg_build_shared() {
   ## debuild, it would report success for a package of an unrequested arch.
   if [ "${#make_package_debs_files_list[@]}" -eq 0 ]; then
     make_output_info "Skipping build for target architecture '${target_architecture}': debian/control declares no binary package for it."
+    return 1
+  fi
+}
+
+make_deb_pkg_build_shared() {
+  local cow_folder base_folder package cowbuilder_chroot_architecture
+  local -a make_cowbuilder_config_file_arg=()
+
+  if ! make_target_architecture_is_built; then
     return 0
   fi
 
@@ -3149,6 +3155,10 @@ make_git_tag_show_latest() {
 
 make_reprepro_shared() {
   local package make_reprepro_codename_list make_reprepro_codename_item changes_file_absolute_path
+
+  if [ "${make_reprepro_cmd}" = "add" ] && ! make_target_architecture_is_built; then
+    return 0
+  fi
 
   ## global dist_build_apt_codename
   ## Can be set by derivative-maker.
