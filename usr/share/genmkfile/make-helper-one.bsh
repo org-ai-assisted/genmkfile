@@ -894,7 +894,7 @@ genmkfile deb-pkg
    Builds a .deb (or source package) from scratch.
 
 genmkfile deb-icup
-   Combination of genmkfile deb-cleanup, deb-pkg-build, genmkfile deb-install and genmkfile deb-cleanup.
+   Combination of genmkfile deb-cleanup, deb-pkg-build, deb-sign, genmkfile deb-install and genmkfile deb-cleanup.
    icup stands for install and cleanup.
 
 genmkfile deb-remove
