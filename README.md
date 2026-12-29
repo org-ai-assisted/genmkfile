@@ -49,7 +49,7 @@ using cowbuilder. To enable cowbuilder, use:
 export make_use_cowbuilder=true
 
 Supports signing packages using debsign.
-(sign the Debian .changes, .buildinfo and .dsc files)
+(sign a Debian .changes and .dsc file pair using GPG)
 export make_use_debsign=true
 
 ## How to install `genmkfile` using apt-get ##
