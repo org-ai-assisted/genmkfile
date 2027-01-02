@@ -87,13 +87,19 @@ def used_licenses_expression():
     )
 
 
+def package_names(dependencies):
+    ## Split on any whitespace: a Debian package name cannot contain whitespace,
+    ## so a stray tab/space from the upstream filter cannot leak into a component.
+    ## ':any' and ':native' qualify the dependency. They are not part of the name.
+    names = (dependency.partition(":")[0] for dependency in dependencies.split())
+    return list(dict.fromkeys(names))
+
+
 def main():
     binpkg = os.environ["BINPKG"]
     version = os.environ["VERSION"]
-    ## Split on any whitespace: a Debian package name cannot contain whitespace,
-    ## so a stray tab/space from the upstream filter cannot leak into a component.
-    deps = os.environ["DEPS"].split()
-    build_deps = os.environ.get("BUILD_DEPS", "").split()
+    deps = package_names(os.environ["DEPS"])
+    build_deps = package_names(os.environ.get("BUILD_DEPS", ""))
     section = os.environ.get("SECTION", "")
     source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH", "")
 
