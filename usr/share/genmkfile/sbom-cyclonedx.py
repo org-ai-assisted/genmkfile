@@ -91,8 +91,9 @@ def package_names(dependencies):
     ## Split on any whitespace: a Debian package name cannot contain whitespace,
     ## so a stray tab/space from the upstream filter cannot leak into a component.
     ## ':any' and ':native' qualify the dependency. They are not part of the name.
+    ## The upstream filter removes '${...}', so '${interp}:any' has no name.
     names = (dependency.partition(":")[0] for dependency in dependencies.split())
-    return list(dict.fromkeys(names))
+    return list(dict.fromkeys(name for name in names if name))
 
 
 def main():
