@@ -353,9 +353,10 @@ make_get_dependencies() {
 make_architecture_covers_target() {
   local architecture_field="$1" target="$2" architecture_token
   ## $architecture_field is a space-separated list that must word-split.
+  ## --force: an exported DEB_HOST_ARCH would win over --host-arch.
   # shellcheck disable=SC2086
   for architecture_token in ${architecture_field}; do
-    if dpkg-architecture --host-arch "${target}" --is "${architecture_token}"; then
+    if dpkg-architecture --force --host-arch "${target}" --is "${architecture_token}"; then
       return 0
     fi
   done
