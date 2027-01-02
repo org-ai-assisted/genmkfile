@@ -92,6 +92,9 @@ if [ "${1:-}" = "deb-pkg" ]; then
     export target_architecture
     "${GENMKFILE_PATH}/make-helper-one.bsh" deb-pkg-build
   done
+  target_architecture="${first_arch}"
+  export target_architecture
+  "${GENMKFILE_PATH}/make-helper-one.bsh" deb-sign
   exit 0
 fi
 
@@ -108,6 +111,11 @@ if [ "${1:-}" = "deb-icup" ]; then
     export target_architecture
     "${GENMKFILE_PATH}/make-helper-one.bsh" deb-pkg-build
   done
+  ## No use for a local installation, but it exercises the signing if the caller
+  ## enabled it (derivative-maker, dm-packaging-helper-script). Off by default.
+  target_architecture="${first_arch}"
+  export target_architecture
+  "${GENMKFILE_PATH}/make-helper-one.bsh" deb-sign
   ## Install only on the host architecture; cross-architecture
   ## install requires dpkg --add-architecture / multiarch setup
   ## which is out of scope for this wrapper.

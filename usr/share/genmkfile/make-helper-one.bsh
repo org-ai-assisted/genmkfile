@@ -279,10 +279,10 @@ make_dependencies_filter_helper() {
   ##   - architecture qualifiers like '[linux-any]' / '[!linux-any]'
   ##   - build-profile restrictions like '<!nocheck>'
   ##   - debhelper substitution markers (${shlibs:Depends} etc.)
-  ## Also reduces '|' to a space, without introducing unnecessary spaces.
-  ##
-  ## NOTE: an 'A | B' alternative keeps both names. Reducing it to the
-  ## first alternative correctly requires complex parsing that we don't need.
+  ## Also reduces '|' and newlines to spaces, without introducing unnecessary
+  ## spaces.
+  temp="$(cat)"
+  temp="${temp//$'\n'/ }"
   temp="$(sed \
     -e 's/,/ /g' \
     -e 's/([^)]*)//g' \
@@ -290,7 +290,7 @@ make_dependencies_filter_helper() {
     -e 's/<[^>]*>//g' \
     -e 's/\${[^}]*}//g' \
     -e 's/|/ /g' \
-    -e 's/ \+/ /g')"
+    -e 's/ \+/ /g' <<< "${temp}")"
   printf "%s\n" "${temp}"
 }
 
@@ -336,7 +336,9 @@ make_get_dependencies() {
   make_require grep-dctrl
 
   local raw_build_depends raw_runtime_depends
-  raw_build_depends="$(grep-dctrl --show-field=Build-Depends --no-field-names '' "${make_debian_control_file_absolute_path}")"
+  ## No commas will separate the Build-Depends-* fields themselves, but that's
+  ## fine because we strip those out anyway.
+  raw_build_depends="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${make_debian_control_file_absolute_path}")"
   make_deb_build_dependencies="$(make_dependencies_filter_helper <<<"${raw_build_depends}")"
 
   raw_runtime_depends="$(grep-dctrl --show-field=Depends --no-field-names '' "${make_debian_control_file_absolute_path}")"
@@ -345,25 +347,35 @@ make_get_dependencies() {
 
 ## Returns 0 (true) if a debian/control 'Architecture:' field value covers the
 ## given target Debian architecture, i.e. dpkg-buildpackage building for that
-## target produces a binary package for this stanza. Handles 'any', the
-## 'linux-any' / 'linux-<arch>' wildcards (e.g. dkms packages), and explicit
-## space-separated architecture lists. The architecture-independent value
-## 'all' is handled separately by the caller.
+## target produces a binary package for this stanza. dpkg decides, so every
+## wildcard it knows works, with its own CPU table ('any-arm' covers armhf). The
+## architecture-independent value 'all' is handled separately by the caller.
 make_architecture_covers_target() {
   local architecture_field="$1" target="$2" architecture_token
   ## $architecture_field is a space-separated list that must word-split.
+  ## --force: an exported DEB_HOST_ARCH would win over --host-arch.
   # shellcheck disable=SC2086
   for architecture_token in ${architecture_field}; do
-    case "${architecture_token}" in
-      any | linux-any)
-        return 0
-        ;;
-      "${target}" | "linux-${target}")
-        return 0
-        ;;
-    esac
+    if dpkg-architecture --force --host-arch "${target}" --is "${architecture_token}"; then
+      return 0
+    fi
   done
   return 1
+}
+
+## Prints the first token of a debian/control 'Architecture:' field value that
+## matches no architecture known to dpkg, such as the typo 'amd46'.
+make_architecture_unknown_token() {
+  local architecture_field="$1" architecture_token matches
+  ## $architecture_field is a space-separated list that must word-split.
+  # shellcheck disable=SC2086
+  for architecture_token in ${architecture_field}; do
+    matches="$(dpkg-architecture --list-known --match-wildcard "${architecture_token}")"
+    if [ -z "${matches}" ]; then
+      printf '%s\n' "${architecture_token}"
+      return 0
+    fi
+  done
 }
 
 ## Split a Debian changelog version into epoch, upstream version and revision.
@@ -403,7 +415,7 @@ make_parse_changelog_version() {
 ## make_debian_control_file_absolute_path from the caller.
 make_get_variables_parse_stanzas() {
   local package binary_package_architecture line skip_debs_artifact architecture_token
-  local package_name_architecture temp stanza_list
+  local package_name_architecture temp stanza_list unknown_token
   package=""
   binary_package_architecture=""
   ## Neither 'Package' nor 'Architecture' is a folded or multiline field
@@ -417,6 +429,13 @@ make_get_variables_parse_stanzas() {
     case "${line}" in
       "Package: "*)
         package="${line#Package: }"
+        ## A new binary stanza starts: clear any 'Architecture:' carried over from
+        ## a PRECEDING stanza that did not reset it. The Source paragraph is
+        ## skipped via 'continue' before the end-of-stanza reset below and may
+        ## itself carry an 'Architecture:' field, which would otherwise leak into
+        ## this stanza and defeat the mandatory-field check. grep-dctrl emits
+        ## Package before Architecture, so this cannot clobber our own value.
+        binary_package_architecture=""
         ;;
       "Architecture: "*)
         binary_package_architecture="${line#Architecture: }"
@@ -431,6 +450,22 @@ make_get_variables_parse_stanzas() {
         if [ -z "${package}" ] || ! [[ "${package}" =~ ^[a-z0-9][a-z0-9+.-]+$ ]]; then
           exit_with_error 1 "invalid binary package name '${package}' in debian/control."
         fi
+        ## 'Architecture' is mandatory for a binary stanza (Debian policy). An
+        ## empty value means a malformed control that dpkg-buildpackage would
+        ## reject; fail loud rather than silently omit the binary and later skip
+        ## the build as if the package legitimately produced nothing.
+        if [ -z "${binary_package_architecture}" ]; then
+          exit_with_error 1 "binary package '${package}' lacks a mandatory 'Architecture:' field in debian/control."
+        fi
+        ## An unknown architecture covers no target, which would otherwise look
+        ## like a package that legitimately produces nothing.
+        if [ "${binary_package_architecture}" != "all" ]; then
+          unknown_token="$(make_architecture_unknown_token "${binary_package_architecture}")"
+          if [ -n "${unknown_token}" ]; then
+            exit_with_error 1 "binary package '${package}' has unknown architecture '${unknown_token}' in debian/control."
+          fi
+        fi
+        make_control_has_binary_package="true"
         true "package: ${package}"
         true "make_pkg_version: ${make_pkg_version}"
         true "make_pkg_revision: ${make_pkg_revision}"
@@ -499,6 +534,59 @@ make_get_variables() {
   [ -n "${make_folder_list_for_un_and_install+x}" ] || make_folder_list_for_un_and_install=()
   if [ "${#make_folder_list_for_un_and_install[@]}" -eq 0 ]; then
     make_folder_list_for_un_and_install=(bin boot dev etc home lib opt sbin srv sys usr var)
+  fi
+
+  ## Extra install excludes from make_install_exclude_list: a whitespace/newline-separated list of
+  ## ABSOLUTE LITERAL paths, settable via an env var OR a pre.bsh config drop-in (both land in this
+  ## same shell var). Appended to the build-residue defaults in genmkfile_install_exclude_patterns.
+  ## Each excludes an exact root-relative path and its whole subtree (e.g. /etc/machine-id). Lets a
+  ## caller keep a shipped file out of 'install' -- e.g. not clobbering a host's /etc/machine-id when
+  ## installing a component checkout over the running system.
+  if [ -n "${make_install_exclude_list:-}" ]; then
+    local -a genmkfile_user_exclude_list=()
+    ## Split on whitespace incl. newlines WITHOUT globbing (read never does pathname expansion);
+    ## -d '' consumes the whole multi-line value.
+    IFS=$' \t\n' read -r -d '' -a genmkfile_user_exclude_list <<< "${make_install_exclude_list}" || true
+    ## genmkfile_install_path_excluded matches a user pattern LITERALLY (quoted, exact path or its
+    ## subtree), so the mode-fix / uninstall loops exactly track the rsync transfer. For that to hold
+    ## the pattern must be an absolute path with NO glob: accept only a leading '/' and reject every
+    ## glob metachar. A glob would diverge -- rsync's wildmatch and bash's case-glob disagree on '*'
+    ## crossing '/', '**', '?'/'[...]' (byte-vs-codepoint under C.UTF-8, differing bracket/range/class
+    ## rules), and '\' (bash escape vs rsync literal) -- so a loose approximation would chmod or delete
+    ## a host file rsync left alone, or abort on a file rsync did not copy. Globbing stays reserved for
+    ## the hardcoded build-residue defaults above (trusted, fixed), which the matcher's bare-component
+    ## branch still handles; only user input is validated here. No bare/relative pattern -- a caller
+    ## excludes a specific shipped path, which is always known absolute.
+    local genmkfile_user_pattern
+    for genmkfile_user_pattern in "${genmkfile_user_exclude_list[@]}"; do
+      case "${genmkfile_user_pattern}" in
+        /*)
+          ;;
+        *)
+          exit_with_error 1 "make_install_exclude_list: pattern '${genmkfile_user_pattern}' must be an absolute path (leading '/'); bare or relative patterns are unsupported."
+          ;;
+      esac
+      case "${genmkfile_user_pattern}" in
+        */)
+          exit_with_error 1 "make_install_exclude_list: trailing-slash pattern '${genmkfile_user_pattern}' is unsupported; pass the path without a trailing '/'."
+          ;;
+        *'*'* | *'?'* | *'['* | *']'*)
+          exit_with_error 1 "make_install_exclude_list: glob pattern '${genmkfile_user_pattern}' is unsupported; pass an exact absolute path (the matcher is literal, not rsync's wildmatch)."
+          ;;
+        *//* | */./* | */../* | */. | */..)
+          ## Non-canonical: rsync and the literal matcher both compare CANONICAL transfer-root paths
+          ## (no '//', '.', '..'), so such a pattern silently matches nothing -> fails OPEN (the host
+          ## file is NOT excluded, then clobbered). Reject rather than normalize.
+          exit_with_error 1 "make_install_exclude_list: non-canonical path '${genmkfile_user_pattern}' is unsupported; pass a canonical absolute path (no '//', '/./' or '/../')."
+          ;;
+      esac
+      ## Backslash: bash's case-glob treats it as an escape, rsync as a literal absent a wildcard;
+      ## stripping it with '//' (no glob ambiguity) detects it. Reject so the two never diverge.
+      if [ "${genmkfile_user_pattern}" != "${genmkfile_user_pattern//\\/}" ]; then
+        exit_with_error 1 "make_install_exclude_list: backslash in '${genmkfile_user_pattern}' is unsupported; pass an exact absolute path without a backslash."
+      fi
+    done
+    genmkfile_install_exclude_patterns+=("${genmkfile_user_exclude_list[@]}")
   fi
 
   local my_user_id
@@ -625,7 +713,15 @@ make_get_variables() {
   make_debian_install_file_relative_path="debian/${make_source_package_name}.install"
 
   all_target_debs_are_arch_all="true"
+  make_control_has_binary_package="false"
   make_get_variables_parse_stanzas
+
+  ## A control with no binary package stanza (source-only / malformed) produces
+  ## nothing to build; dpkg-buildpackage would abort. Fail loud here rather than
+  ## let the empty make_package_debs_files_list read as a legitimate skip below.
+  if [ "${make_control_has_binary_package}" = "false" ]; then
+    exit_with_error 1 "debian/control declares no binary package to build."
+  fi
 
   true "make_package_list: ${make_package_list[*]}"
   true "make_package_debs_files_list: ${make_package_debs_files_list[*]}"
@@ -746,8 +842,10 @@ genmkfile manpages
    Create man pages from the man source folder. Output is stored in auto-generated-man-pages folder.
 
 genmkfile sbom
-   Create software bill of materials files in CycloneDX format for each binary
-   package in debian/control.
+   Create a source-level software bill of materials in CycloneDX format for each
+   binary package in debian/control. Written to
+   \${dist_sbom_packages_dir} (default \"\${HOME}/sourcesown/dist-sbom-packages\") as
+   pkg-name_version_source.cdx.json, never into the source tree.
 
 genmkfile uch
    Create a changelog.upstream file pointing to git history.
@@ -780,17 +878,24 @@ genmkfile deb-all-dep-echo
    Echo the combined build + runtime dependencies.
 
 genmkfile deb-pkg-build
-   Create a deb, which will be stored in the parent folder.
+   Create a deb, which will be stored in the parent folder. Does not sign.
+
+genmkfile deb-sign
+   Sign the .changes, .buildinfo and .dsc files of all architectures, if
+   make_use_debsign=true.
+
+genmkfile deb-sign-check
+   Test if deb-sign would be able to sign.
 
 genmkfile deb-install
    Install deb from the parent folder.
 
 genmkfile deb-pkg
-   Combination of genmkfile deb-cleanup, dist, debdist, debdsc and deb-pkg-build.
+   Combination of genmkfile deb-cleanup, dist, debdist, debdsc, deb-pkg-build and deb-sign.
    Builds a .deb (or source package) from scratch.
 
 genmkfile deb-icup
-   Combination of genmkfile deb-cleanup, deb-pkg-build, genmkfile deb-install and genmkfile deb-cleanup.
+   Combination of genmkfile deb-cleanup, deb-pkg-build, deb-sign, genmkfile deb-install and genmkfile deb-cleanup.
    icup stands for install and cleanup.
 
 genmkfile deb-remove
@@ -896,6 +1001,17 @@ genmkfile git-push
    The caller is responsible for filtering make_git_push_branches /
    make_git_push_remotes to refs that exist locally; genmkfile errors
    out on a missing branch or remote.
+
+genmkfile git-push-refspecs
+   Atomic push of exactly the given objects to each listed remote, in
+   parallel. No local branch or tag name is looked up, so a caller that
+   verified an object knows that this object is what gets pushed.
+   Environment variables:
+     make_git_push_refspecs       space-separated list of
+                                  FULL_OBJECT_ID:refs/heads/BRANCH and
+                                  FULL_OBJECT_ID:refs/tags/TAG (required)
+     make_git_push_remotes        space-separated remote list (unset -> origin)
+     make_git_tag_push_cache_dir  cache root for skip-already-pushed (unset -> no cache)
 
 genmkfile git-tag-show-latest
    Echo the most recent git tag to stdout.
@@ -1291,14 +1407,15 @@ make_manpages() {
   shopt -u globstar dotglob nullglob
 }
 
-## FIXME: SBOMs cannot be stored in packages themselves, as they must contain
-## dependency version information which is build-time dependent and would break
-## reproducible builds.
+## Write one source-level SBOM per binary package in debian/control to the SBOM
+## archive. Never written into the source tree: a committed copy goes stale on the
+## next version bump.
 make_sbom() {
-  local control_file pkg_version package_list binpkg_name raw_dep_lines_str \
-    dep_lines_str sbom_tag sbom_src is_multi_package
+  local control_file pkg_version pkg_source_date_epoch pkg_section \
+    package_list binpkg_name binpkg_section raw_dep_lines_str dep_lines_str \
+    sbom_dir sbom_out sbom_stage_dir raw_build_depends_str build_dep_lines_str
 
-  make_require grep-dctrl dpkg-parsechangelog python3
+  make_require grep-dctrl dpkg-parsechangelog python3 safe-rm
 
   control_file="${make_debian_control_file_absolute_path:-debian/control}"
   if ! test -f "${control_file}"; then
@@ -1306,13 +1423,24 @@ make_sbom() {
     return 0
   fi
   pkg_version="$(dpkg-parsechangelog --file='debian/changelog' --show-field='Version')"
+  pkg_source_date_epoch="${SOURCE_DATE_EPOCH:-$(dpkg-parsechangelog --file='debian/changelog' --show-field='Timestamp')}"
+  pkg_section="$(grep-dctrl --field=Source --regex --show-field=Section --no-field-names '.' "${control_file}")"
+  raw_build_depends_str="$(grep-dctrl --show-field=Build-Depends,Build-Depends-Arch,Build-Depends-Indep --no-field-names '' "${control_file}" || true)"
+  build_dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_build_depends_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
-  is_multi_package="false"
-  if make_pkgfiles_multi_package; then
-    is_multi_package="true"
+  ## Match sbom-cyclonedx.py reuse detection: REUSE.toml OR .reuse/dep5.
+  if [ -f 'REUSE.toml' ] || [ -f '.reuse/dep5' ]; then
+    make_require reuse
   fi
 
-  mkdir --parents -- usr/share/sbom
+  ## Same variable and default as dm-packaging-helper-script pkg_sbom_archive.
+  sbom_dir="${dist_sbom_packages_dir:-${HOME}/sourcesown/dist-sbom-packages}"
+  ## 'reuse lint' would scan SBOMs inside the source tree, so their license would
+  ## leak into the next SBOM.
+  if [[ "$(realpath --canonicalize-missing -- "${sbom_dir}")/" == "$(realpath -- "${PWD}")/"* ]]; then
+    exit_with_error 1 "dist_sbom_packages_dir '${sbom_dir}' is inside the source tree '${PWD}'."
+  fi
+  mkdir --parents -- "${sbom_dir}"
 
   package_list="$(grep-dctrl --show-field=Package --no-field-names '' "${control_file}")"
   while IFS= read -r binpkg_name; do
@@ -1325,15 +1453,26 @@ make_sbom() {
     raw_dep_lines_str="$(grep-dctrl --field=Package --exact-match "${binpkg_name}" --show-field=Pre-Depends,Depends --no-field-names "${control_file}" || true)"
     dep_lines_str="$(make_dependencies_filter_helper <<< "${raw_dep_lines_str}" | tr ' ' '\n' | LC_ALL=C sort --unique)"
 
-    sbom_tag=""
-    if [ "${is_multi_package}" = "true" ]; then
-      sbom_tag="#${binpkg_name}"
-    fi
-    sbom_src="usr/share/sbom/${binpkg_name}.cdx.json${sbom_tag}"
+    ## Per-binary Section, falling back to the source-level Section.
+    binpkg_section="$(grep-dctrl --field=Package --exact-match "${binpkg_name}" --show-field=Section --no-field-names "${control_file}")"
+    [ -n "${binpkg_section}" ] || binpkg_section="${pkg_section}"
 
-    DEPS="${dep_lines_str}" BINPKG="${binpkg_name}" VERSION="${pkg_version}" \
-      "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_src}"
-    make_output_info "${FUNCNAME[0]}: wrote ${sbom_src}"
+    ## '_source' cannot collide with the '_<arch>' names dm-sbom-archive writes
+    ## into the same directory. Epoch stripped, as in .deb file names.
+    sbom_out="${sbom_dir}/${binpkg_name}_${pkg_version#*:}_source.cdx.json"
+    ## Unique, because checkouts share the archive. dm-sbom-archive gitignores
+    ## '.dm-sbom-stage.*'.
+    sbom_stage_dir="$(mktemp --directory --tmpdir="${sbom_dir}" -- .dm-sbom-stage.XXXXXXXX)"
+    DEPS="${dep_lines_str}" BUILD_DEPS="${build_dep_lines_str}" BINPKG="${binpkg_name}" \
+      VERSION="${pkg_version}" SECTION="${binpkg_section}" \
+      SOURCE_DATE_EPOCH="${pkg_source_date_epoch}" \
+      "${GENMKFILE_PATH}/sbom-cyclonedx.py" > "${sbom_stage_dir}/sbom.cdx.json" || {
+      safe-rm --recursive --force -- "${sbom_stage_dir}"
+      exit_with_error 1 "SBOM generation failed for '${binpkg_name}'."
+    }
+    mv --force --no-target-directory -- "${sbom_stage_dir}/sbom.cdx.json" "${sbom_out}"
+    safe-rm --recursive --force -- "${sbom_stage_dir}"
+    make_output_info "${FUNCNAME[0]}: wrote ${sbom_out}"
   done <<< "${package_list}"
 }
 
@@ -1488,15 +1627,35 @@ make_debhelper_token_check() {
   [ "${nullglob_was_set}" = "true" ] || shopt -u nullglob
 }
 
-make_deb_pkg_build_shared() {
-  local cow_folder base_folder package
-  local -a make_cowbuilder_config_file_arg=()
-
-  ## See if we even need to do a build.
+## Returns 1 if there is no build, and so no .changes file, for $target_architecture.
+make_target_architecture_is_built() {
   # shellcheck disable=SC2154 ## first_arch is exported by make-helper.bsh
   if [ "${all_target_debs_are_arch_all}" = 'true' ] \
     && ! [ "${target_architecture}" = "${first_arch}" ]; then
     make_output_info "Skipping build because all binaries built by this package are arch-all and they have already been built."
+    return 1
+  fi
+
+  ## No binary package is produced for this target architecture because
+  ## every stanza's 'Architecture:' restriction excludes it (for example an
+  ## 'Architecture: linux-amd64' dkms package targeted at arm64).
+  ## dpkg-buildpackage would abort with "no binary packages to build", so
+  ## skip this target. make_get_variables already rejected a malformed /
+  ## binary-package-less control, so an empty list here always means a
+  ## well-formed package that simply produces nothing for this target arch.
+  ## This includes builds without cowbuilder: do NOT fall through to the native
+  ## debuild, it would report success for a package of an unrequested arch.
+  if [ "${#make_package_debs_files_list[@]}" -eq 0 ]; then
+    make_output_info "Skipping build for target architecture '${target_architecture}': debian/control declares no binary package for it."
+    return 1
+  fi
+}
+
+make_deb_pkg_build_shared() {
+  local cow_folder base_folder package cowbuilder_chroot_architecture
+  local -a make_cowbuilder_config_file_arg=()
+
+  if ! make_target_architecture_is_built; then
     return 0
   fi
 
@@ -1573,8 +1732,19 @@ beforehand?"
     ## snapshot (e.g. '.0', '.1') so parallel package builds do not collide on one
     ## 'cow.cow_<arch>'. Empty by default -> unchanged single-build behavior. The read-only
     ## 'base.cow_<arch>' is shared safely (cowbuilder only reads it to seed each snapshot).
-    cow_folder="${cowbuilder_cache_dir}/cow.cow_${target_architecture}${make_cow_suffix:-}"
-    base_folder="${cowbuilder_cache_dir}/base.cow_${target_architecture}"
+    ## The cowbuilder base/snapshot must match the architecture cowbuilder is
+    ## invoked with (--architecture). For a trivially-cross-buildable package
+    ## that is the BUILD-HOST architecture -- the target .deb is produced via
+    ## --host-arch, so no per-target base is needed; otherwise it is the target
+    ## architecture (emulated). Deriving these from the target arch instead would
+    ## demand a base.cow_<target> that trivially-cross builds deliberately avoid.
+    if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
+      cowbuilder_chroot_architecture="${host_architecture}"
+    else
+      cowbuilder_chroot_architecture="${target_architecture}"
+    fi
+    cow_folder="${cowbuilder_cache_dir}/cow.cow_${cowbuilder_chroot_architecture}${make_cow_suffix:-}"
+    base_folder="${cowbuilder_cache_dir}/base.cow_${cowbuilder_chroot_architecture}"
 
     if [ -n "${dist_build_pbuilder_config_file:-}" ] && [ -r "${dist_build_pbuilder_config_file}" ]; then
       make_cowbuilder_config_file_arg=(--configfile "${dist_build_pbuilder_config_file}")
@@ -1662,21 +1832,25 @@ beforehand?"
     ## runs standalone it is unset and this expands to nothing, keeping
     ## unprivileged standalone builds working.
 
-    local cowbuilder_target_architecture cowbuilder_host_architecture_maybe
+    local cowbuilder_debbuildopts="-sa"
+    local -a cowbuilder_cross_opts=()
     if [ "${package_is_trivially_cross_buildable}" = "true" ]; then
       ## --host-arch is, unintuitively, the architecture one is building a
-      ## package for, **not** the architecture one is building package on.
-      ## This is an artifact of compiler cross-build terminology. Therefore
-      ## this is not a typo; the target architecture (which we pass to
-      ## --architecture) is the architecture of the build host, while the
-      ## "host" architecture is the architecture of the build target.
-      cowbuilder_target_architecture="${host_architecture}"
-      cowbuilder_host_architecture_maybe="--host-arch ${target_architecture}"
-    else
-      cowbuilder_target_architecture="${target_architecture}"
-      cowbuilder_host_architecture_maybe=""
+      ## package FOR, not the architecture one is building ON (an artifact of
+      ## compiler cross-build terminology). cowbuilder runs as the build host
+      ## (--architecture ${cowbuilder_chroot_architecture} = host_architecture)
+      ## and cross-produces the ${target_architecture} .deb via --host-arch.
+      ##
+      ## --no-auto-cross, given twice: do not install a cross compiler and the C
+      ## library of the target. These packages compile nothing, and Debian has
+      ## neither for ports such as ppc64 and powerpc. pbuilder then no longer
+      ## passes --host-arch to dpkg-buildpackage itself.
+      cowbuilder_cross_opts=( --no-auto-cross --no-auto-cross --host-arch "${target_architecture}" )
+      cowbuilder_debbuildopts+=" --host-arch ${target_architecture}"
     fi
 
+    ## --configfile first: pbuilder reads the options in order, so a setting in that
+    ## file would replace an option before it.
     # shellcheck disable=SC2086
     make_log_and_run \
       ${SUDO_TO_ROOT} \
@@ -1684,10 +1858,10 @@ beforehand?"
       ${COWBUILDER_PREFIX:-} \
       ${UNSHARE_PID_NS:-} \
       cowbuilder \
-      --debbuildopts="-sa" \
-      --architecture "${cowbuilder_target_architecture}" \
-      ${cowbuilder_host_architecture_maybe} \
       "${make_cowbuilder_config_file_arg[@]}" \
+      --debbuildopts="${cowbuilder_debbuildopts}" \
+      --architecture "${cowbuilder_chroot_architecture}" \
+      "${cowbuilder_cross_opts[@]}" \
       --build "${make_main_dsc_file}" \
       --basepath "${base_folder}" \
       --buildplace "${cow_folder}" \
@@ -1729,37 +1903,6 @@ sudo genmkfile deb-all-dep"
       "$@"
   fi
 
-  make_output_info "make_use_debsign: '${make_use_debsign:-}' | make_debsign_opts: '${make_debsign_opts:-}' | whoami: '$(whoami)' | DEBEMAIL: '${DEBEMAIL:-}'"
-  if [ "${make_use_debsign:-}" = "true" ]; then
-    make_require debsign sq
-    deb_variables_check
-
-    ## clearsign's $make_main_changes_file
-    ## $make_debsign_opts is intentionally unquoted: user-supplied
-    ## flags like '-k<keyid> --re-sign' must split into argv slots.
-    # shellcheck disable=SC2086
-    make_log_and_run debsign ${make_debsign_opts:-} "${make_main_changes_file}"
-
-    ## sanity test
-    #make_log_and_run gpg --verify "$make_main_changes_file"
-    make_log_and_run sq verify --signer-email "${DEBEMAIL}" --cleartext "${make_main_changes_file}"
-
-    #       ## Required, otherwise:
-    #       ## dpkg-source: error: unpack target exists: /tmp/tmp.n1V3KXmMtI
-    #       genmkfile_dpkg_source_test_extract_temp_dir="${genmkfile_temp_dir}/temp"
-    #       ## Sanity test.
-    #       ## Broken under Trixie, disabled. See:
-    #       ## https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1110172
-    #       ## TODO: consider re-enabling in Debian forky
-    #       make_log_and_run \
-    #         dpkg-source \
-    #            --require-strong-checksums \
-    #            --require-valid-signature \
-    #            --extract \
-    #            "$make_main_dsc_file" \
-    #            "${genmkfile_dpkg_source_test_extract_temp_dir}/"
-  fi
-
   for package in "${make_package_debs_files_list[@]}"; do
     if ! test -f "${package}"; then
       exit_with_error 1 "File '${package}' does not exist."
@@ -1781,6 +1924,66 @@ sudo genmkfile deb-all-dep"
       make_output_info "lintian not installed, skipping."
     fi
   fi
+}
+
+## Args: <file>...
+## Sign with debsign. It also signs the .dsc and .buildinfo files
+## that a .changes file lists, and updates their checksums in it.
+make_deb_sign_files() {
+  make_require debsign dscverify sq
+  deb_variables_check
+  make_output_info "make_debsign_opts: '${make_debsign_opts:-}' | whoami: '$(whoami)' | DEBEMAIL: '${DEBEMAIL}'"
+  ## --no-re-sign: the .changes files of all architectures list the same .dsc. A
+  ## second signature on it would invalidate the checksum in the earlier ones. Last,
+  ## so that $make_debsign_opts cannot override it.
+  ##
+  ## $make_debsign_opts is intentionally unquoted: user-supplied
+  ## flags like '-p <program>' must split into argv slots.
+  # shellcheck disable=SC2086
+  make_log_and_run debsign ${make_debsign_opts:-} --no-re-sign "$@"
+}
+
+## Args: <file>...
+make_deb_verify_signatures() {
+  local file
+  for file in "$@"; do
+    make_log_and_run sq verify --signer-email "${DEBEMAIL}" --cleartext "${file}"
+  done
+}
+
+## Must run once, after the builds for all architectures: each build writes the
+## shared .dsc again, unsigned.
+make_deb_sign() {
+  local file_prefix file
+  local -a changes_files
+  if [ "${make_use_debsign:-}" != "true" ]; then
+    make_output_info "make_use_debsign is not 'true' - not signing."
+    return 0
+  fi
+  file_prefix="${DISTDIR}/${make_source_package_name}_${make_pkg_version}${make_pkg_revision}"
+  shopt -s nullglob
+  changes_files=( "${file_prefix}"_*.changes )
+  shopt -u nullglob
+  if [ "${#changes_files[@]}" -eq 0 ]; then
+    make_output_info "No .changes file, nothing was built - not signing."
+    return 0
+  fi
+  make_deb_sign_files "${changes_files[@]}"
+  make_deb_verify_signatures "${file_prefix}.dsc" "${file_prefix}"_*.buildinfo "${changes_files[@]}"
+  ## Checksums only, the signatures are verified above.
+  for file in "${changes_files[@]}"; do
+    make_log_and_run dscverify --no-sig-check "${file}"
+  done
+}
+
+## Sign a throwaway file, to find a missing key before a build.
+make_deb_sign_check() {
+  local test_file
+  deb_variables_check
+  test_file="${genmkfile_temp_dir}/sign-check.dsc"
+  printf '%s\n' "Source: sign-check" "Maintainer: ${DEBFULLNAME} <${DEBEMAIL}>" > "${test_file}"
+  make_deb_sign_files "${test_file}"
+  make_deb_verify_signatures "${test_file}"
 }
 
 make_lintian_on_warning() {
@@ -2103,24 +2306,73 @@ genmkfile_install_exclude_patterns=(
 )
 
 genmkfile_install_path_excluded() {
-  ## True when any component of the path matches the shared exclude set.
-  local rest="${1#/}" comp pattern
-  ## Split on '/' with parameter expansion, since 'read' splits on newlines.
-  while [ -n "${rest}" ]; do
-    comp="${rest%%/*}"
-    rest="${rest#"${comp}"}"
-    rest="${rest#/}"
-    [ -n "${comp}" ] || continue
-    for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
-      # shellcheck disable=SC2254  ## pattern is an intentional glob
-      case "${comp}" in
-        ${pattern})
-          return 0
-          ;;
-      esac
-    done
+  ## True when the path matches the shared exclude set. An ANCHORED pattern (leading '/') matches
+  ## the full root-relative path ('/etc/machine-id' -> exactly that file, like rsync's anchored
+  ## --exclude); a bare pattern matches any single path component (build residue like '*.pyc',
+  ## '.git'). The anchored case is required so a file excluded from the rsync is ALSO skipped by
+  ## the mode-fix loop -- otherwise install would still chmod it on the destination (e.g. loosen a
+  ## host's 0444 /etc/machine-id to 0644).
+  ## Force case-SENSITIVE matching regardless of the AMBIENT shell state: the install mirrors a
+  ## case-sensitive rsync, so '/etc/foo' must NOT match a shipped '/etc/FOO'. bash 'case' folds
+  ## case under 'shopt -s nocasematch' EVEN for a quoted pattern, in BOTH arms below, so turn it
+  ## off (save + restore, like the nullglob handling elsewhere here) rather than trust the ambient
+  ## state -- a build with BASHOPTS=nocasematch would otherwise mark a shipped '/etc/FOO' excluded,
+  ## leaving the mode-fix loop to skip it (stale 0600) and uninstall to orphan it.
+  local path_full="/${1#/}" rest comp pattern nocasematch_was_set result=1
+  shopt -q nocasematch && nocasematch_was_set="true" || nocasematch_was_set="false"
+  shopt -u nocasematch
+  for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+    case "${pattern}" in
+      /*)
+        ## Anchored = the exact root-relative path OR its whole subtree (rsync, given the same
+        ## pattern, skips a matched directory and everything under it). Match the pattern LITERALLY
+        ## (it is quoted, so no bash glob crossing '/', which rsync never does): user anchored
+        ## patterns are validated glob-free at ingestion, and the hardcoded defaults are all bare.
+        case "${path_full}" in
+          "${pattern}" | "${pattern}"/*)
+            result=0
+            ;;
+        esac
+        ;;
+    esac
+    if [ "${result}" -eq 0 ]; then
+      break
+    fi
   done
-  return 1
+  if [ "${result}" -ne 0 ]; then
+    ## Split on '/' with parameter expansion, since 'read' splits on newlines.
+    rest="${1#/}"
+    while [ -n "${rest}" ]; do
+      comp="${rest%%/*}"
+      rest="${rest#"${comp}"}"
+      rest="${rest#/}"
+      [ -n "${comp}" ] || continue
+      for pattern in "${genmkfile_install_exclude_patterns[@]}"; do
+        case "${pattern}" in
+          /*)
+            ## Anchored patterns are handled against the full path above.
+            continue
+            ;;
+        esac
+        # shellcheck disable=SC2254  ## pattern is an intentional glob
+        case "${comp}" in
+          ${pattern})
+            result=0
+            ;;
+        esac
+        if [ "${result}" -eq 0 ]; then
+          break
+        fi
+      done
+      if [ "${result}" -eq 0 ]; then
+        break
+      fi
+    done
+  fi
+  if [ "${nocasematch_was_set}" = "true" ]; then
+    shopt -s nocasematch
+  fi
+  return "${result}"
 }
 
 make_helper() {
@@ -2525,7 +2777,6 @@ make_git_tag_shared() {
       exit_with_error 1 "package is '${make_source_package_name}' but variable make_git_tag_sign_appendix is empty."
     fi
   fi
-  [ -n "${make_git_push_remotes:-}" ] || make_git_push_remotes="origin"
   make_git_tag_shared_done="true"
 }
 
@@ -2566,12 +2817,10 @@ make_git_tag_sign() {
   make_function_run make_git_tag_verify
 }
 
-## FIXME: This function's name implies that it verifies a *tag*, and
-## developer-meta-files uses it as such, but in practice it verifies
-## the commit a tag points to. It should probably verify the actual
-## tag instead. See corresponding TODO near
-## developer-meta-files/usr/libexec/developer-meta-files/git-helpers.bsh
-## function 'internal_git_verify_ref'.
+## TODO: forky: verify the tag object's own signature here. sq-git can't do
+## this yet, but will hopefully be able to in Forky. See matching TODO at
+## developer-meta-files/usr/bin/dm-packaging-helper-script function
+## 'internal_git_verify_object'.
 make_git_tag_verify() {
   make_function_run make_git_tag_shared
   #make_log_and_run git verify-tag -- "$make_git_tag_version_number"
@@ -2650,7 +2899,7 @@ make_git_verify() {
 ##
 ## Layout:
 ##   ${make_git_tag_push_cache_dir}/<repo>/<remote>.txt
-##   Each line: <remote-url>:<tag>:<full-40-char-commit-sha>
+##   Each line: <remote-url>:<tag>:<full object id of the tag>
 ##
 ## Including the remote URL in each line invalidates on 'git remote
 ## set-url' (stale entries stay in the file but won't match the new
@@ -2700,85 +2949,101 @@ git_tag_push_cache_write() {
   append-once "${cache_file}" "${remote_url}:${tag}:${sha}"
 }
 
-## Args: <remote> <branch>... [-- <tag>...]. With no '--'/tags it pushes only
-## the given branches. A branch already at the remote tip (per its tracking
-## ref) is skipped.
+## Args: <remote> <refspec>...
+## refspec: FULL_OBJECT_ID:refs/heads/BRANCH or FULL_OBJECT_ID:refs/tags/TAG.
+## A branch already at the remote tip (per its tracking ref) is skipped.
 git_push_to_remote() {
-  local remote branch tag tag_sha local_sha tracking_ref arg sep_seen
-  local -a branches tags tags_to_push refspecs
+  local remote refspec object_id destination branch tag tracking_ref
+  local -a push_refspecs pushed_tags
 
   remote="$1"
   shift
 
-  branches=()
-  tags=()
-  sep_seen='false'
-  for arg in "$@"; do
-    if [ "${arg}" = '--' ]; then
-      sep_seen='true'
-      continue
-    fi
-    if [ "${sep_seen}" = 'true' ]; then
-      tags+=( "${arg}" )
-    else
-      branches+=( "${arg}" )
-    fi
+  push_refspecs=()
+  ## Each entry: <tag>:<object id>
+  pushed_tags=()
+  for refspec in "$@"; do
+    object_id="${refspec%%:*}"
+    destination="${refspec#*:}"
+    case "${destination}" in
+      refs/heads/*)
+        branch="${destination#refs/heads/}"
+        tracking_ref="refs/remotes/${remote}/${branch}"
+        if git show-ref --verify --quiet -- "${tracking_ref}" \
+            && [ "$(git rev-parse --verify "${tracking_ref}^{commit}")" = "${object_id}" ]; then
+          make_output_cached "branch '${branch}' (${object_id:0:12}) already at remote '${remote}' tip"
+          continue
+        fi
+        ;;
+      refs/tags/*)
+        tag="${destination#refs/tags/}"
+        if git_tag_push_cache_check "${remote}" "${tag}" "${object_id}"; then
+          make_output_cached "tag '${tag}' (${object_id:0:12}) already pushed to '${remote}'"
+          continue
+        fi
+        pushed_tags+=( "${tag}:${object_id}" )
+        ;;
+    esac
+    ## '^{object}' because git push would prefer a branch or tag named like the
+    ## bare object id.
+    push_refspecs+=( "${object_id}^{object}:${destination}" )
   done
 
-  tags_to_push=()
-  for tag in "${tags[@]}"; do
-    tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
-    if git_tag_push_cache_check "${remote}" "${tag}" "${tag_sha}"; then
-      make_output_cached "tag '${tag}' (${tag_sha:0:12}) already pushed to '${remote}'"
-    else
-      tags_to_push+=( "${tag}" )
-    fi
-  done
-
-  refspecs=()
-  for branch in "${branches[@]}"; do
-    local_sha="$(git rev-parse --verify "refs/heads/${branch}^{commit}")"
-    tracking_ref="refs/remotes/${remote}/${branch}"
-    if git show-ref --verify --quiet -- "${tracking_ref}" \
-        && [ "$(git rev-parse --verify "${tracking_ref}^{commit}")" = "${local_sha}" ]; then
-      make_output_cached "branch '${branch}' (${local_sha:0:12}) already at remote '${remote}' tip"
-      continue
-    fi
-    refspecs+=( "refs/heads/${branch}:refs/heads/${branch}" )
-  done
-  for tag in "${tags_to_push[@]}"; do
-    refspecs+=( "refs/tags/${tag}:refs/tags/${tag}" )
-  done
-
-  if [ "${#refspecs[@]}" -eq 0 ]; then
+  if [ "${#push_refspecs[@]}" -eq 0 ]; then
     make_output_cached "nothing to push to '${remote}' (all branches at remote tip, all tags cached)"
     return 0
   fi
 
-  make_log_and_run git push --atomic --porcelain -- "${remote}" "${refspecs[@]}"
+  ## 'push.followTags' and 'push.recurseSubmodules' in the user's git config must
+  ## not add refs that are not listed.
+  make_log_and_run git push --atomic --porcelain --no-follow-tags --recurse-submodules=no \
+    -- "${remote}" "${push_refspecs[@]}"
 
-  for tag in "${tags_to_push[@]}"; do
-    tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
-    git_tag_push_cache_write "${remote}" "${tag}" "${tag_sha}"
+  for tag in "${pushed_tags[@]}"; do
+    ## A tag name cannot contain ':'.
+    git_tag_push_cache_write "${remote}" "${tag%%:*}" "${tag#*:}"
   done
 }
 
-make_git_push_shared() {
-  local mode branch remote tag tags_at_tip current_branch unique_tags_raw
-  local -a branches remotes all_tags unique_tags tags_report_maybe
-  local -A push_label=()
+## Sets: refspecs
+make_git_push_read_refspecs() {
+  local refspec object_id object_type
 
-  # shellcheck source=../../../../helper-scripts/usr/libexec/helper-scripts/parallel.bsh
-  source "${HELPER_SCRIPTS_PATH:-}/usr/libexec/helper-scripts/parallel.bsh"
+  ## Fold newlines to spaces so we can support newline-separated values too.
+  read -r -a refspecs <<< "${make_git_push_refspecs//$'\n'/ }"
+  [ "${#refspecs[@]}" -gt 0 ] \
+    || exit_with_error 1 "make_git_push_refspecs parses to an empty list (whitespace-only?)."
+  for refspec in "${refspecs[@]}"; do
+    case "${refspec}" in
+      :*)
+        exit_with_error 1 "no object id in entry '${refspec}' in make_git_push_refspecs."
+        ;;
+      *:refs/heads/*)
+        object_type='commit'
+        ;;
+      *:refs/tags/*)
+        object_type='object'
+        ;;
+      *)
+        exit_with_error 1 "invalid destination in entry '${refspec}' in make_git_push_refspecs."
+        ;;
+    esac
+    ## Only a full object id resolves to itself. An abbreviated id or a name
+    ## would be looked up again at push time.
+    object_id="${refspec%%:*}"
+    [ "$(git rev-parse --verify --quiet --end-of-options "${object_id}^{${object_type}}")" = "${object_id}" ] \
+      || exit_with_error 1 "not a full ${object_type} id in entry '${refspec}' in make_git_push_refspecs."
+    git check-ref-format "${refspec#*:}" \
+      || exit_with_error 1 "invalid destination in entry '${refspec}' in make_git_push_refspecs."
+  done
+}
 
-  make_require git
-  make_require append-once
+## Sets: refspecs
+make_git_push_resolve_refspecs() {
+  local mode branch commit tags_at_tip current_branch refspecs_raw
+  local -a branches tag_refspecs
 
-  mode="${1:-}"
-
-  if [ "${mode}" = 'with-tags' ]; then
-    make_function_run make_git_tag_shared
-  fi
+  mode="$1"
 
   if [ -n "${make_git_push_branches:-}" ]; then
     ## Fold newlines to spaces so we can support newline-separated values too.
@@ -2796,6 +3061,41 @@ make_git_push_shared() {
     branches=( "${current_branch}" )
   fi
 
+  refspecs=()
+  tag_refspecs=()
+  for branch in "${branches[@]}"; do
+    commit="$(git rev-parse --verify "refs/heads/${branch}^{commit}")"
+    refspecs+=( "${commit}:refs/heads/${branch}" )
+    [ "${mode}" = 'with-tags' ] || continue
+    tags_at_tip="$(git for-each-ref --points-at="${commit}" --format='%(objectname):%(refname)' refs/tags)"
+    [ -n "${tags_at_tip}" ] \
+      || exit_with_error 1 "no tag at tip of branch '${branch}'; create a signed tag at the tip before pushing."
+    mapfile -t -O "${#tag_refspecs[@]}" tag_refspecs <<< "${tags_at_tip}"
+  done
+
+  ## Two branches at the same commit list the same tags.
+  refspecs_raw="$(printf "%s\n" "${refspecs[@]}" "${tag_refspecs[@]}" | sort --unique)"
+  mapfile -t refspecs <<< "${refspecs_raw}"
+}
+
+make_git_push_shared() {
+  local mode remote duplicate_destinations
+  local -a refspecs remotes
+  local -A push_label=()
+
+  # shellcheck source=../../../../helper-scripts/usr/libexec/helper-scripts/parallel.bsh
+  source "${HELPER_SCRIPTS_PATH:-}/usr/libexec/helper-scripts/parallel.bsh"
+
+  make_require git
+  make_require append-once
+
+  mode="$1"
+
+  if [ "${mode}" = 'with-tags' ]; then
+    make_function_run make_git_tag_shared
+  fi
+
+  [ -n "${make_git_push_remotes:-}" ] || make_git_push_remotes="origin"
   ## Fold newlines to spaces so we can support newline-separated values too.
   read -r -a remotes <<< "${make_git_push_remotes//$'\n'/ }"
   [ "${#remotes[@]}" -gt 0 ] \
@@ -2805,43 +3105,34 @@ make_git_push_shared() {
       || exit_with_error 1 "remote '${remote}' (from make_git_push_remotes) does not exist in this repo."
   done
 
-  if [ "${mode}" = 'with-tags' ]; then
-    all_tags=()
-    for branch in "${branches[@]}"; do
-      tags_at_tip="$(git tag --points-at "refs/heads/${branch}")"
-      [ -n "${tags_at_tip}" ] \
-        || exit_with_error 1 "no tag at tip of branch '${branch}'; create a signed tag at the tip before pushing."
-      while IFS= read -r tag; do
-        [ -n "${tag}" ] || continue
-        all_tags+=( "${tag}" )
-      done <<< "${tags_at_tip}"
-    done
-
-    unique_tags_raw="$(printf "%s\n" "${all_tags[@]}" | sort --unique)"
-    mapfile -t unique_tags <<< "${unique_tags_raw}"
-
-    for remote in "${remotes[@]}"; do
-      git_push_to_remote "${remote}" "${branches[@]}" -- "${unique_tags[@]}" &
-      ## push_label is consumed by name in 'parallel_wait push_label'.
-      # shellcheck disable=SC2034
-      push_label[$!]="${remote}"
-    done
-    tags_report_maybe=" tags=[${unique_tags[*]}]"
+  ## Resolved once, before the parallel pushes: every remote gets the same
+  ## objects even if a branch or tag moves meanwhile.
+  refspecs=()
+  if [ "${mode}" = 'refspecs' ]; then
+    make_git_push_read_refspecs
   else
-    for remote in "${remotes[@]}"; do
-      git_push_to_remote "${remote}" "${branches[@]}" &
-      # shellcheck disable=SC2034
-      push_label[$!]="${remote}"
-    done
-    tags_report_maybe=''
+    make_git_push_resolve_refspecs "${mode}"
   fi
+
+  ## git push rejects this itself, but only if neither entry is skipped as
+  ## already pushed.
+  duplicate_destinations="$(printf "%s\n" "${refspecs[@]#*:}" | sort | uniq --repeated)"
+  [ -z "${duplicate_destinations}" ] \
+    || exit_with_error 1 "more than one object for the same destination: '${duplicate_destinations}'"
+
+  for remote in "${remotes[@]}"; do
+    git_push_to_remote "${remote}" "${refspecs[@]}" &
+    ## push_label is consumed by name in 'parallel_wait push_label'.
+    # shellcheck disable=SC2034
+    push_label[$!]="${remote}"
+  done
 
   # shellcheck disable=SC2154
   if ! parallel_wait push_label; then
-    exit_with_error 1 "atomic push failed: branches=[${branches[*]}]${tags_report_maybe} remote(s)=[${parallel_failures[*]}]"
+    exit_with_error 1 "atomic push failed: refspecs=[${refspecs[*]}] remote(s)=[${parallel_failures[*]}]"
   fi
 
-  make_output_info "atomic push succeeded: branches=[${branches[*]}]${tags_report_maybe} remotes=[${remotes[*]}]"
+  make_output_info "atomic push succeeded: refspecs=[${refspecs[*]}] remotes=[${remotes[*]}]"
 }
 
 make_git_tag_push() {
@@ -2850,6 +3141,12 @@ make_git_tag_push() {
 
 make_git_push() {
   make_function_run make_git_push_shared without-tags
+}
+
+make_git_push_refspecs() {
+  [ -n "${make_git_push_refspecs:-}" ] \
+    || exit_with_error 1 "make_git_push_refspecs is not set."
+  make_function_run make_git_push_shared refspecs
 }
 
 make_git_tag_show_latest() {
@@ -2865,7 +3162,11 @@ make_git_tag_show_latest() {
 }
 
 make_reprepro_shared() {
-  local package make_reprepro_codename_list make_reprepro_codename_item changes_file_absolute_path
+  local make_reprepro_codename_list make_reprepro_codename_item changes_file_absolute_path
+
+  if [ "${make_reprepro_cmd}" = "add" ] && ! make_target_architecture_is_built; then
+    return 0
+  fi
 
   ## global dist_build_apt_codename
   ## Can be set by derivative-maker.
@@ -2898,25 +3199,25 @@ make_reprepro_shared() {
       # shellcheck disable=SC2086
       make_log_and_run ${make_reprepro_wrapper} --ignore=wrongdistribution --ignore=surprisingarch include "${make_reprepro_codename_item}" "${changes_file_absolute_path}"
     else
-      for package in "${make_package_list[@]}"; do
-        # shellcheck disable=SC2086
-        make_log_and_run ${make_reprepro_wrapper} remove "${make_reprepro_codename_item}" "${package}"
-        # shellcheck disable=SC2086
-        make_log_and_run ${make_reprepro_wrapper} removesrc "${make_reprepro_codename_item}" "${package}"
-        ## Avoid the following issue during the next package "include".
-        # File "pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc" is already registered with different checksums!
-        # md5 expected: e6645bc3ef5cbb3769b8be0a008f8b01, got: 3142ef469a2bcab118dd772da437a80b
-        # sha1 expected: 154a00a18c2d60d4d10148abab5ce809e85cbe86, got: b6da54d5d481180adf5298cd031e7381bf7253ba
-        # sha256 expected: c5312451a92bda546a4d8e4331f835fecf1dbc07ebf99f21d67eab9e5082967d, got: 6a2f2d3aaba452659385a7727c246e45dfbb76af40a98278912a3a1d3c8563c8
-        # There have been errors!'
-        # shellcheck disable=SC2086
-        make_log_and_run ${make_reprepro_wrapper} deleteunreferenced
-        ## Results in:
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.debian.tar.xz
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1_all.deb
-        # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5.orig.tar.xz
-      done
+      ## All packages in one call: with one call per package, a source package with
+      ## dozens of binary packages takes many minutes.
+      # shellcheck disable=SC2086
+      make_log_and_run ${make_reprepro_wrapper} remove "${make_reprepro_codename_item}" "${make_package_list[@]}"
+      # shellcheck disable=SC2086
+      make_log_and_run ${make_reprepro_wrapper} removesrcs "${make_reprepro_codename_item}" "${make_package_list[@]}"
+      ## Avoid the following issue during the next package "include".
+      # File "pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc" is already registered with different checksums!
+      # md5 expected: e6645bc3ef5cbb3769b8be0a008f8b01, got: 3142ef469a2bcab118dd772da437a80b
+      # sha1 expected: 154a00a18c2d60d4d10148abab5ce809e85cbe86, got: b6da54d5d481180adf5298cd031e7381bf7253ba
+      # sha256 expected: c5312451a92bda546a4d8e4331f835fecf1dbc07ebf99f21d67eab9e5082967d, got: 6a2f2d3aaba452659385a7727c246e45dfbb76af40a98278912a3a1d3c8563c8
+      # There have been errors!'
+      # shellcheck disable=SC2086
+      make_log_and_run ${make_reprepro_wrapper} deleteunreferenced
+      ## Results in:
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.debian.tar.xz
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1.dsc
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5-1_all.deb
+      # deleting and forgetting pool/main/a/anon-apt-sources-list/anon-apt-sources-list_6.5.orig.tar.xz
     fi
   done
 }
@@ -3058,7 +3359,7 @@ if was_executed "${BASH_SOURCE[0]}"; then
     case "${__arg}" in
     '' | help | test | --)
       ;;
-    git-push | git-tag-push)
+    git-push | git-push-refspecs | git-tag-push)
       __git_only=true
       ;;
     deb-build-dep | deb-run-dep | deb-all-dep | \

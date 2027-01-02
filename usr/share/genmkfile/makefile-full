@@ -156,6 +156,9 @@ git-tag-push:
 git-push:
 	$(GENMKFILE_PATH)/make-helper.bsh git-push
 
+git-push-refspecs:
+	$(GENMKFILE_PATH)/make-helper.bsh git-push-refspecs
+
 git-tag-show-latest:
 	$(GENMKFILE_PATH)/make-helper.bsh git-tag-show-latest
 
